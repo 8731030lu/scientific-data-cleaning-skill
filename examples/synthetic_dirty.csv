@@ -1,0 +1,9 @@
+sample_id,conc_mgL,measured_date,note
+S-01,12.5,2023-01-05,
+s-01 ,12.500,2023-01-05,duplicate of S-01 with space/case noise
+S-02,-999,2023/1/6,missing sentinel
+S-03,0,2023-01-07,"true zero, keep as 0"
+S-04,<LOD,2023-01-08,below detection limit
+S-05,1.2e3,2023-01-09,scientific notation
+S-06,150,2023-01-10,"out of physical range (QC max 100)"
+S-07,ＮＡ,2023-01-11,fullwidth NA

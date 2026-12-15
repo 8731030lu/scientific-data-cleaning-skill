@@ -1,0 +1,35 @@
+{
+  "case_id": "<取自 /input/case.json 的 case_id，必须原样填写>",
+  "status": "success | partial | failed（按实际运行填写）",
+  "summary": {
+    "rows_in": 0,
+    "rows_out": 0,
+    "cell_changes": 0,
+    "rows_dropped": 0,
+    "rules_applied": 0,
+    "failures": 0
+  },
+  "artifacts": {
+    "cleaned_table": ["cleaned_<表名>.csv"],
+    "dropped": "dropped.csv",
+    "rules": "rules.csv",
+    "change_log": "change_log.csv",
+    "quality_report": "quality_report.md",
+    "reconciliation": "report_reconciliation.json",
+    "run_log": "run_log.txt",
+    "charts": [],
+    "scripts": ["scripts/run_cleaning.py"]
+  },
+  "<output_contract 字段逐一放这里>": {
+    "提示": "case.json 里 output_contract 声明的每个字段都必须出现在 result.json 顶层，键名一字不差；此处仅为占位示例，提交前删除"
+  },
+  "sources": [
+    {"name": "<材料文件名>", "path": "/input/<相对路径>", "sha256": "<快照哈希>"}
+  ],
+  "uncertainty": [],
+  "change_records": {
+    "count": 0,
+    "detail_file": "change_log.csv"
+  },
+  "failures": []
+}
