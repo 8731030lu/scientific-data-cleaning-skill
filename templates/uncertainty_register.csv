@@ -1,0 +1,3 @@
+decision_id,subject,question,chosen,reference_answer,source_location,acceptable_range,uncertainty,needs_human
+EXAMPLE-001,conc_mgL 缺失码 -999,示例字典声明 -999 为缺失还是真值？,按缺失码处理并标录入缺失,按字典 §3 未检出的哨兵值,data_dictionary.md#字段说明-L6,仅当字典别有说明时改判,低,no
+EXAMPLE-002,conc_mgL 单位换算,mg/L 换算为 μg/mL 的因子与方向？,使用工单给定因子 1 并保留原值列,1 mg/L = 1 μg/mL,workorder.md#步骤3,因子 1（精确）,低,no

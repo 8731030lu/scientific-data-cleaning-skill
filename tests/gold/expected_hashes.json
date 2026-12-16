@@ -1,0 +1,13 @@
+{
+  "change_log.csv": "ebd4188d439b70f1441f6d51e6305ed925f04c32af7c335f83c30c978f44c0c2",
+  "cleaned_synthetic_dirty.csv": "c055a97ca2eaf7f068dc98e6fde62b624924fbb7efbe8886bedc2384e069e866",
+  "conflicts.csv": "8a48d9c7177a1ee256c7ca981ccd1780ef03f76211827c43122a72164ee3ca12",
+  "dropped.csv": "4a379e30cbec5d49390ea8bfb31ec020df67db51dd2892c54f0fe65b3960cc42",
+  "outliers.csv": "fc2726e75066ab500b097d720426aba221337c80c298657d253b75962891256b",
+  "quality_issues.csv": "3d6e3f7dc9c3eb7d97616e2e6fa1ed51f3aeaa7832d04db4a22a0b7784d6e737",
+  "quality_report.md": "e3ce2d17a223e2f6d4a1619714b363716bdc398ae2f178a9ae455e1f4825a8b7",
+  "report_metrics.json": "ae47b174fb60e39a1cff89d1804dcb705a56273c55b864ade249f38585fa8cde",
+  "report_reconciliation.json": "aacac9769d06646329b5ebef5879f8b9041060f8132810711bb55b12b4044c6c",
+  "result.json": "16f67aa0aa9d40c6078c8b4c759cdd0737153f91bc843e566e1290aa2969a83f",
+  "rules.csv": "4deffcdde81f0d356dbb330f1b1084aa33d8d94a5586ab04b145980d0bc8eb7c"
+}

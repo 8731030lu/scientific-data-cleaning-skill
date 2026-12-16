@@ -1,23 +1,33 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-run_cleaning.py — 配置驱动的科研数据清洗流水线（scientific-data-cleaning Skill 配套脚本）
+run_cleaning.py — 配置驱动的科研数据清洗流水线 (Skill v2.0)
 
 用法:
-    python run_cleaning.py <config.py> [--workdir DIR]
+    python run_cleaning.py <config.py> [--workdir DIR] [--strict]
 
-config.py 必须定义 CONFIG 字典（字段见 examples/config_example.py）。
-若只给一个输入文件，可省略 --workdir，输出写到输入文件同级的 out/ 目录。
+config.py 定义 CONFIG 字典（字段见 examples/config_example.py）。
 
-设计纪律（与 SKILL.md 六条总原则一致，任何情况下不得违反）:
-  1. 读取一律按字符串读入，不静默解析类型；原始值永远保留。
-  2. 缺失值只标注类型，绝不填补；真值 0 不动。
-  3. 每个单元格级改动写 change_log；被去重/剔除的行写 dropped.csv。
-  4. 质量报告中的全部数字由本脚本从清洗表计算生成（单一事实来源）。
-  5. 输出前自动做“报告-表格对账”断言，结果写 report_reconciliation.json。
-  6. 旧输出目录备份而非删除；原始输入文件永不被改写。
+v2.0 相对 v1 的关键补强（对应 challenge-a0e888fa 的五类处理与复核要求）:
+  1. 真实对账：输出 report_metrics.json，质量报告内嵌机器可读指标块；
+     重读清洗表重算并逐项比对，--strict 不一致时退出码 4（不再空断言）。
+  2. 确定性重跑：数据产物不含时间戳；易变元数据（时间/耗时/版本/命令）写入
+     run_manifest.json；同一输入重复运行的数据产物 sha256 相同。
+  3. 日期处理：显式格式解析 -> ISO 化；歧义日期标记 date_ambiguous 不猜；
+     无时区不擅自附加时区；原值列保留。
+  4. 异常值决策：物理上下限 + Tukey IQR + MAD 修正 z 诊断；outliers.csv 记录
+     判据、决策（flag/drop/winsorize）、理由与依据；默认只 flag 不改值，
+     drop/winsorize 必须由配置 basis_authorization 显式授权，且逐项留痕。
+  5. 重复冲突：近似主键（空白/连字符/全角、可选时间窗）分组；组内字段冲突写入
+     conflicts.csv（不同取值、保留行、保留理由）。
+  6. 低检出限：识别 <LOD / <数值 并记录检出限；默认保持删失（不填补）；
+     工单显式授权时才做 LOD/2 等替代并记 change_log。
+  7. 配置 schema 校验、分隔符自动探测、反向换算验证、LOD/质量指标清单
+     quality_issues.csv、证据清单 evidence_manifest.json。
 
-运行环境: Python 3.9+，依赖 pandas；图表需 matplotlib（缺失时跳过图表并记录）。
+六条总原则不变: 字典工单优先 / 不推断不填补 / 有改动必有记录 /
+单一事实来源 / 可复跑 / 诚实失败。
+运行环境: Python 3.9+，依赖 pandas；图表需 matplotlib（缺失时跳过并记录）。
 """
 from __future__ import annotations
 
@@ -25,7 +35,7 @@ import argparse
 import csv
 import hashlib
 import json
-import math
+import re
 import shutil
 import sqlite3
 import sys
@@ -33,11 +43,13 @@ import time
 import traceback
 import unicodedata
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, getcontext
 from pathlib import Path
 
-LOG_LINES = []
+SKILL_VERSION = "2.0.0"
+getcontext().prec = 28
 
+LOG_LINES = []
 try:  # Windows 控制台按 UTF-8 输出，避免日志乱码；失败不影响运行
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -59,7 +71,7 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-# ---------------------------------------------------------------- 编码判定
+# ============================================================ 编码与读取
 
 ENCODING_CANDIDATES = ["utf-8-sig", "utf-8", "gb18030", "big5", "cp1252", "latin-1", "utf-16"]
 
@@ -91,7 +103,15 @@ def detect_encoding(path: Path):
     return best, evidence
 
 
-# ---------------------------------------------------------------- 数据读取
+def sniff_sep(path: Path, encoding: str):
+    """分隔符自动探测；失败回退逗号并记录。"""
+    try:
+        sample = Path(path).read_text(encoding=encoding, errors="replace")[:8192]
+        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
+        return dialect.delimiter, "sniffed"
+    except Exception:
+        return ",", "default_comma"
+
 
 def read_table(spec: dict, base_dir: Path = None) -> tuple:
     """按 kind 读取表格；全部按字符串读入（na_filter=False）。返回 (df, note)。"""
@@ -107,17 +127,26 @@ def read_table(spec: dict, base_dir: Path = None) -> tuple:
         if enc == "auto" or not enc:
             enc, evidence = detect_encoding(path)
             note = f"encoding={enc} ({evidence})"
-        sep = spec.get("sep", None) if spec.get("sep") else ("\t" if kind == "tsv" else ",")
+        else:
+            note = f"encoding={enc} (declared)"
+        sep = spec.get("sep")
+        if sep in (None, "", "auto"):
+            if kind == "tsv":
+                sep, sev = "\t", "tsv_default"
+            else:
+                sep, sev = sniff_sep(path, enc)
+        else:
+            sev = "declared"
         try:
             df = pd.read_csv(path, encoding=enc, sep=sep, dtype=str,
                              na_filter=False, keep_default_na=False, engine="python")
         except Exception:
-            # 回退: 显式分隔符 + C 引擎
             df = pd.read_csv(path, encoding=enc, sep="," if sep is None else sep, dtype=str,
                              na_filter=False, keep_default_na=False)
-        note = f"kind=csv sep={sep!r} " + note
+        note = f"kind=csv sep={sep!r}({sev}) " + note
     elif kind in ("xlsx", "xls"):
-        raw = pd.read_excel(path, dtype=object, engine="openpyxl" if kind == "xlsx" else None)
+        raw = pd.read_excel(path, dtype=object, engine="openpyxl" if kind == "xlsx" else None,
+                            sheet_name=spec.get("sheet", 0))
         for col in raw.columns:
             s = raw[col]
             mask = s.isna()
@@ -130,7 +159,7 @@ def read_table(spec: dict, base_dir: Path = None) -> tuple:
         query = spec.get("query")
         if not query:
             raise ValueError("sqlite 输入必须在 spec['query'] 中给出只读查询语句")
-        uri = f"file:{path}?mode=ro"
+        uri = path.resolve().as_uri() + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True)
         try:
             df = pd.read_sql_query(query, conn)
@@ -142,27 +171,126 @@ def read_table(spec: dict, base_dir: Path = None) -> tuple:
             s = s.astype(str)
             s[mask] = ""
             df[col] = s
-        note = f"kind=sqlite query={query!r} (只读连接)"
+        note = f"kind=sqlite query={query!r} (只读连接 mode=ro)"
     else:
         raise ValueError(f"未知输入 kind: {kind}")
-    # 统一列名: 去首尾空白
     df.columns = [str(c).strip() for c in df.columns]
     return df, note
 
 
-# ---------------------------------------------------------------- 工具函数
+# ============================================================ 配置校验
+
+VALID_FIELD_KEYS = {
+    "kind", "id_field", "unit", "qc_min", "qc_max", "convert_to", "missing_codes",
+    "missing_types", "missing_type", "lod_value", "lod_policy", "date_formats",
+    "thousands", "decimal_comma", "outliers", "basis", "note",
+}
+VALID_INPUT_KINDS = {"csv", "tsv", "txt", "xlsx", "xls", "sqlite", "db"}
+VALID_FIELD_KINDS = {"id", "number", "text", "date"}
+
+
+def validate_config(cfg) -> tuple:
+    """返回 (errors, warnings)。errors 非空则拒绝运行。"""
+    errors, warnings = [], []
+    if not isinstance(cfg, dict):
+        return ["CONFIG 不是字典"], warnings
+    for k in ("case_id", "inputs", "fields"):
+        if k not in cfg:
+            errors.append(f"缺少顶层键 CONFIG['{k}']")
+    if not isinstance(cfg.get("inputs"), list) or not cfg.get("inputs"):
+        errors.append("CONFIG['inputs'] 必须是非空列表")
+    else:
+        for i, sp in enumerate(cfg["inputs"]):
+            if not isinstance(sp, dict) or "path" not in sp:
+                errors.append(f"inputs[{i}] 缺少 path")
+                continue
+            k = sp.get("kind", "csv")
+            if k not in VALID_INPUT_KINDS:
+                errors.append(f"inputs[{i}].kind='{k}' 不在 {sorted(VALID_INPUT_KINDS)} 中")
+            if k in ("sqlite", "db") and not sp.get("query"):
+                errors.append(f"inputs[{i}](sqlite) 必须给出 query")
+    if not isinstance(cfg.get("fields"), dict) or not cfg.get("fields"):
+        errors.append("CONFIG['fields'] 必须是非空字典")
+    else:
+        for fname, fc in cfg["fields"].items():
+            if not isinstance(fc, dict):
+                errors.append(f"fields['{fname}'] 不是字典")
+                continue
+            kind = fc.get("kind", "text")
+            if kind not in VALID_FIELD_KINDS:
+                errors.append(f"fields['{fname}'].kind='{kind}' 不在 {sorted(VALID_FIELD_KINDS)} 中")
+            for uk in fc:
+                if uk not in VALID_FIELD_KEYS:
+                    warnings.append(f"fields['{fname}'] 含未知键 '{uk}'（被忽略）")
+            conv = fc.get("convert_to")
+            if conv is not None:
+                if not isinstance(conv, dict) or "unit" not in conv or "factor" not in conv:
+                    errors.append(f"fields['{fname}'].convert_to 需要 {{'unit':..., 'factor':...}}")
+                else:
+                    try:
+                        Decimal(str(conv["factor"]))
+                    except InvalidOperation:
+                        errors.append(f"fields['{fname}'].convert_to.factor 无法解析为数值")
+                    if str(fc.get("unit", "")).strip().lower() in ("", "unknown", "未知"):
+                        warnings.append(f"fields['{fname}'] 单位不明，convert_to 将被跳过（unit_uncertain）")
+            for bound in ("qc_min", "qc_max", "lod_value"):
+                if fc.get(bound) is not None:
+                    try:
+                        Decimal(str(fc[bound]))
+                    except InvalidOperation:
+                        errors.append(f"fields['{fname}'].{bound} 不是数值")
+            outs = fc.get("outliers")
+            if outs is not None and not isinstance(outs, dict):
+                errors.append(f"fields['{fname}'].outliers 必须是字典")
+    dd = cfg.get("dedupe")
+    if dd is not None:
+        if not isinstance(dd, dict):
+            errors.append("CONFIG['dedupe'] 必须是字典")
+        elif not dd.get("keys"):
+            errors.append("CONFIG['dedupe'].keys 必须非空（否则请删除 dedupe 配置）")
+    if not isinstance(cfg.get("charts", []), list):
+        errors.append("CONFIG['charts'] 必须是列表")
+    return errors, warnings
+
+
+def normalize_outlier_cfg(fc: dict, warnings: list, fname: str) -> dict:
+    """规范化 outliers 配置并执行授权规则：drop/winsorize 无授权则降级为 flag。"""
+    o = dict(fc.get("outliers") or {})
+    methods = o.get("methods", ["bounds", "iqr", "mad"])
+    decision = o.get("decision", "flag")
+    if decision not in ("flag", "drop", "winsorize"):
+        warnings.append(f"fields['{fname}'].outliers.decision='{decision}' 无效，改用 flag")
+        decision = "flag"
+    if decision != "flag" and not str(o.get("basis_authorization", "")).strip():
+        warnings.append(f"fields['{fname}'] 要求 decision={decision} 但缺少 basis_authorization（工单依据），已降级为 flag 并记入 uncertainty")
+        o["_downgraded"] = True
+        decision = "flag"
+    o["methods"] = [m for m in methods if m in ("bounds", "iqr", "mad")] or ["bounds"]
+    o["decision"] = decision
+    o["iqr_k"] = Decimal(str(o.get("iqr_k", "1.5")))
+    o["mad_threshold"] = Decimal(str(o.get("mad_threshold", "3.5")))
+    o["basis_authorization"] = str(o.get("basis_authorization", ""))
+    return o
+
+
+# ============================================================ 数值工具
 
 FULLWIDTH_DIGITS = {ord(c): ord(d) for c, d in zip("０１２３４５６７８９．＋－", "0123456789.+-")}
+LOD_RE = re.compile(r"^[<＜]\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)$")
+LOD_TOKENS = {"<LOD", "<LOQ", "<DL", "BDL", "低于检出限", "低于定量限"}
+NOT_DETECTED_TOKENS = {"ND", "N.D.", "D.N.", "未检出", "NOT DETECTED", "NOT DETECTED."}
 
 
-def parse_decimal(raw: str, thousands: str = None):
+def parse_decimal(raw: str, thousands: str = None, decimal_comma: bool = False):
     """把字符串解析为 Decimal；失败返回 (None, 原因)。不猜值。"""
     s = (raw or "").strip()
     if s == "":
         return None, "empty"
     s = s.translate(FULLWIDTH_DIGITS)
     s = s.replace("\u00a0", "").replace(" ", "")
-    if thousands:
+    if decimal_comma:
+        s = s.replace(".", "").replace(",", ".")
+    elif thousands:
         s = s.replace(thousands, "")
     try:
         return Decimal(s), None
@@ -170,27 +298,88 @@ def parse_decimal(raw: str, thousands: str = None):
         return None, f"parse_error:{raw!r}"
 
 
-def normalize_key(s: str, flags: list) -> str:
-    """主键规范化: strip / casefold / fullwidth。flags 来自字段配置 key_norm。"""
-    t = (s or "").strip()
+def fmt_dec(d: Decimal) -> str:
+    """Decimal -> 字符串: 保留全部有效位、去尾零、不用科学计数法。"""
+    if d == 0:
+        return "0"
+    s = format(d, "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return s
+
+
+def round_stat(d: Decimal, places: int = 12) -> Decimal:
+    """统计量显示值：保留至多 places 位小数，去除长尾；用于 mean/median/std。"""
+    q = Decimal(1).scaleb(-places)
+    try:
+        r = d.quantize(q)
+        return r if r == d else r
+    except InvalidOperation:
+        return d
+
+
+def median_dec(vals):
+    s = sorted(vals)
+    n = len(s)
+    if n % 2 == 1:
+        return s[n // 2]
+    return (s[n // 2 - 1] + s[n // 2]) / Decimal(2)
+
+
+def quantile_dec(vals, q: Decimal):
+    s = sorted(vals)
+    n = len(s)
+    if n == 1:
+        return s[0]
+    pos = Decimal(n - 1) * q
+    lo = int(pos)
+    hi = min(lo + 1, n - 1)
+    if lo == hi:
+        return s[lo]
+    frac = pos - Decimal(lo)
+    return s[lo] + (s[hi] - s[lo]) * frac
+
+
+def lod_limit_from_value(v: str):
+    """识别 '<0.05'/'<LOD' 形态中的数值检出限；无则返回 None。"""
+    s = (v or "").strip()
+    m = LOD_RE.match(s)
+    if m:
+        try:
+            return Decimal(m.group(1))
+        except InvalidOperation:
+            return None
+    return None
+
+
+def normalize_key(s: str, flags, remove_chars) -> str:
+    t = str(s or "")
     if "fullwidth" in flags:
         t = unicodedata.normalize("NFKC", t)
+    t = t.strip()
+    for ch in remove_chars or []:
+        t = t.replace(ch, "")
+    if "collapse_space" in flags:
+        t = " ".join(t.split())
     if "casefold" in flags:
         t = t.casefold()
-    if "strip" in flags:
-        t = t.strip()
     return t
 
 
-def fmt_decimal(d: Decimal) -> str:
-    """Decimal 转字符串: 保留全部有效位，避免浮点噪声。"""
-    return format(d, "f") if d == d.to_integral() and abs(d) < Decimal("1e15") else str(d)
+# ============================================================ 读取主循环
 
-
-# ---------------------------------------------------------------- 主流水线
-
-def run(cfg: dict, workdir: Path) -> int:
+def run(cfg: dict, workdir: Path, strict: bool = False) -> int:
     import pandas as pd
+
+    t0 = time.time()
+    errors, warnings = validate_config(cfg)
+    if errors:
+        print("CONFIG 校验失败:")
+        for e in errors:
+            print("  - " + e)
+        return 3
+    for w in warnings:
+        log("CONFIG 警告: " + w)
 
     out = workdir / "out"
     if out.exists():
@@ -212,22 +401,37 @@ def run(cfg: dict, workdir: Path) -> int:
     dedupe_cfg = cfg.get("dedupe", None)
     charts_cfg = cfg.get("charts", [])
     workorder = cfg.get("workorder", [])
+    seed = cfg.get("seed", 0)
 
-    log(f"case_id={case_id} 开始")
+    log(f"case_id={case_id} skill_version={SKILL_VERSION} 开始")
     log(f"python={sys.version.split()[0]} pandas={pd.__version__}")
 
-    rules = []          # 规则表行
-    change_log = []     # 单元格改动
-    dropped_rows = []   # 被去重/剔除的行
+    rules = []
+    change_log = []
+    dropped_rows = []
+    outlier_rows = []
+    conflict_rows = []
     failures = []
+    uncertainties = []
+    input_info = []
+    all_metrics = {"skill_version": SKILL_VERSION, "case_id": case_id, "tables": {}}
 
     # ---- Step A: 读入全部输入表
     frames = {}
     for i, spec in enumerate(cfg.get("inputs", [])):
         name = spec.get("name", f"table{i+1}")
-        log(f"读取输入 {name}: {spec['path']}")
-        if "hash" not in spec:
-            log(f"  sha256({name}) = {sha256(base_dir / Path(spec['path']))}")
+        in_path = Path(spec["path"])
+        if not in_path.is_absolute():
+            in_path = base_dir / in_path
+        log(f"读取输入 {name}: {in_path}")
+        if not in_path.exists():
+            failures.append({"step": "read", "input": name, "error": f"file not found: {in_path}"})
+            log(f"  文件不存在: {in_path}")
+            continue
+        h = sha256(in_path)
+        input_info.append({"name": name, "path": spec["path"], "sha256": h,
+                           "bytes": in_path.stat().st_size})
+        log(f"  sha256({name}) = {h}")
         try:
             df, note = read_table(spec, base_dir)
         except Exception as exc:
@@ -235,11 +439,17 @@ def run(cfg: dict, workdir: Path) -> int:
             log(f"  读取失败: {exc} (记入 failures，继续其余输入)")
             continue
         log(f"  {note}; shape={df.shape}; columns={list(df.columns)}")
+        for col in df.columns:
+            if col not in fields:
+                rules.append({"table": name, "rule_id": "unmapped-col", "field": col,
+                              "action": "preserve_untouched",
+                              "params": "字段未在 fields 配置中声明，原样保留不解析",
+                              "basis": "dictionary/fields 未声明", "affected_rows": len(df)})
         frames[name] = df
 
     if not frames:
         log("无可用输入表，产出空交付物（status=partial）")
-        _write_empty_outputs(out, case_id, failures)
+        _write_empty_outputs(out, case_id, failures, warnings)
         return 2
 
     # ---- Step B: 逐表清洗
@@ -247,6 +457,7 @@ def run(cfg: dict, workdir: Path) -> int:
         log(f"清洗表 {name} (行数 {len(df)})")
         df = df.copy()
         n_rows_in = len(df)
+        n_cols_in = len(df.columns)
         id_field = next((f for f, c in fields.items() if c.get("id_field") and f in df.columns), None)
         df.insert(0, "__row_id__", [f"{name}#{i+1}" for i in range(len(df))])
 
@@ -265,288 +476,789 @@ def run(cfg: dict, workdir: Path) -> int:
                 "action": action, "rule_id": rule_id, "basis": basis,
             })
 
-        # 1) 缺失值标注（不填补）
+        table_metrics = {
+            "rows_in": n_rows_in, "rows_out": None, "cols_in": n_cols_in, "cols_out": None,
+            "fields": {}, "duplicates": {"groups": 0, "dropped_rows": 0, "conflicts": 0},
+            "dropped_rows": 0, "outliers_total": 0, "charts": [],
+        }
+
+        # ---- 1) 缺失值标注（不填补）
         for field, fc in fields.items():
             if field not in df.columns:
-                rules.append({"rule_id": f"miss-{field}", "field": field, "action": "missing_mark",
-                              "params": "字段不在表中", "basis": fc.get("basis", ""),
-                              "affected_rows": 0, "table": name})
+                rules.append({"table": name, "rule_id": f"miss-{field}", "field": field,
+                              "action": "missing_mark", "params": "字段不在表中",
+                              "basis": fc.get("basis", ""), "affected_rows": 0})
+                table_metrics["fields"].setdefault(field, {})["missing"] = {"count": 0, "rate_pct": "0.00", "by_type": {}}
                 continue
             codes = set(fc.get("missing_codes", [])) | missing_codes
             missing_types = fc.get("missing_types", {})
             default_type = fc.get("missing_type", "录入缺失")
-            n = 0
             mcol = f"{field}__missing_type"
-            if mcol not in df.columns:
-                df[mcol] = ""
+            df[mcol] = ""
+            lod_col = f"{field}__lod_limit"
+            if fc.get("kind") == "number":
+                df[lod_col] = ""
+            n_missing = 0
+            by_type = {}
+            lod_vals = []
+            lod_policy = fc.get("lod_policy") or {}
             for i, v in enumerate(df[field]):
-                if v in codes or (isinstance(v, str) and v.strip() == ""):
-                    mtype = missing_types.get(v, default_type)
-                    df.at[i, mcol] = mtype
-                    if v != "":
-                        log_change(i, field, v, "", "missing_mark", f"miss-{field}", fc.get("basis", ""))
-                    n += 1
-            rules.append({"rule_id": f"miss-{field}", "field": field, "action": "missing_mark",
+                sv = v if isinstance(v, str) else str(v)
+                mtype = None
+                lod_lim = None
+                if (sv in codes or sv.strip() == ""
+                        or sv.strip().upper() in LOD_TOKENS
+                        or sv.strip().upper() in NOT_DETECTED_TOKENS):
+                    mtype = missing_types.get(sv, missing_types.get(sv.strip(), default_type))
+                    lod_lim = lod_limit_from_value(sv)
+                    if lod_lim is None and mtype == "低于检出限":
+                        lod_lim = lod_limit_from_value(sv)
+                    # 未显式配置映射时的语义默认（与 reference/missing_value_codes.md 一致）
+                    if sv not in missing_types and sv.strip() not in missing_types:
+                        up = sv.strip().upper()
+                        if up in LOD_TOKENS:
+                            mtype = "低于检出限"
+                        elif up in NOT_DETECTED_TOKENS:
+                            mtype = "未检测"
+                elif LOD_RE.match(sv.strip()):
+                    mtype = "低于检出限"
+                    lod_lim = lod_limit_from_value(sv)
+                if mtype is None:
+                    continue
+                df.at[i, mcol] = mtype
+                by_type[mtype] = by_type.get(mtype, 0) + 1
+                n_missing += 1
+                if lod_lim is not None:
+                    lod_vals.append(fmt_dec(lod_lim))
+                    if fc.get("kind") == "number":
+                        df.at[i, lod_col] = fmt_dec(lod_lim)
+                if sv != "":
+                    log_change(i, field, sv, "", "missing_mark", f"miss-{field}", fc.get("basis", ""))
+                # LOD 替代：仅当工单显式授权（authorized_by 非空）且 policy 给出时才执行
+                if mtype == "低于检出限" and lod_lim is not None and lod_policy.get("authorized_by"):
+                    mode = str(lod_policy.get("mode", "keep"))
+                    if mode != "keep" and f"{field}__num" in df.columns:
+                        pass  # 在数值列建立后处理（见下方），此处先记录
+            table_metrics["fields"].setdefault(field, {})["missing"] = {
+                "count": n_missing,
+                "rate_pct": None,  # 行数确定后填
+                "by_type": dict(sorted(by_type.items())),
+                "lod_values": sorted(set(lod_vals)),
+            }
+            rules.append({"table": name, "rule_id": f"miss-{field}", "field": field,
+                          "action": "missing_mark",
                           "params": f"codes={sorted(codes)[:8]}{'...' if len(codes) > 8 else ''} default_type={default_type}",
-                          "basis": fc.get("basis", ""), "affected_rows": n, "table": name})
+                          "basis": fc.get("basis", ""), "affected_rows": n_missing})
 
-        # 2) 数值解析 + 单位换算 + QC 标记
+        # ---- 2) 数值解析 + 单位换算（不修改源列）
+        lod_substitutions = {}
         for field, fc in fields.items():
             if field not in df.columns or fc.get("kind") != "number":
                 continue
             num_col, err_col, unit_col = f"{field}__num", f"{field}__parse_flag", f"{field}__unit"
-            if num_col not in df.columns:
-                df[num_col], df[err_col], df[unit_col] = "", "", fc.get("unit", "")
+            df[num_col] = ""
+            df[err_col] = ""
+            df[unit_col] = str(fc.get("unit", ""))
             conv = fc.get("convert_to")
             conv_col = f"{field}__{conv['unit']}" if conv else None
-            if conv and conv_col not in df.columns:
+            if conv_col:
                 df[conv_col] = ""
             thousands = fc.get("thousands")
-            n_parse_err = n_conv = n_flag = 0
+            decimal_comma = bool(fc.get("decimal_comma", False))
+            n_parse_err = 0
+            n_conv = 0
+            roundtrip_ok = True
+            unit_ok = str(fc.get("unit", "")).strip().lower() not in ("", "unknown", "未知")
+            if conv and not unit_ok:
+                uncertainties.append({"field": field, "issue": "unit_uncertain",
+                                      "detail": "字段单位不明，跳过单位换算（不猜因子）"})
             for i, v in enumerate(df[field]):
-                if df.at[i, f"{field}__missing_type"]:
+                mtype = df.at[i, f"{field}__missing_type"]
+                if mtype:
+                    # LOD 替代仅在工单显式授权时执行
+                    lod_policy = fc.get("lod_policy") or {}
+                    if mtype == "低于检出限" and lod_policy.get("authorized_by"):
+                        mode = str(lod_policy.get("mode", "keep"))
+                        lim_s = str(df.at[i, f"{field}__lod_limit"] if f"{field}__lod_limit" in df.columns else "")
+                        if not lim_s:
+                            lim_s = str(lod_policy.get("lod_value", fc.get("lod_value", "")) or "")
+                        lim, _ = parse_decimal(lim_s) if lim_s else (None, "none")
+                        if mode == "half_lod" and lim is not None:
+                            sub = lim / Decimal(2)
+                            df.at[i, num_col] = fmt_dec(sub)
+                            log_change(i, field, v, fmt_dec(sub), "lod_substitute",
+                                       f"lod-{field}",
+                                       f"工单授权: {lod_policy.get('authorized_by')}; mode=half_lod; LOD={fmt_dec(lim)}")
+                            n_sub = lod_substitutions.get(field, 0) + 1
+                            lod_substitutions[field] = n_sub
                     continue
-                d, err = parse_decimal(v, thousands)
+                d, err = parse_decimal(v, thousands, decimal_comma)
                 if err:
                     df.at[i, err_col] = err
                     log_change(i, field, v, v, "parse_error", f"num-{field}", fc.get("basis", ""))
                     n_parse_err += 1
                     continue
-                df.at[i, num_col] = fmt_decimal(d)
-                if conv:
+                df.at[i, num_col] = fmt_dec(d)
+                if conv and unit_ok:
                     try:
-                        d2 = d * Decimal(str(conv["factor"]))
+                        factor = Decimal(str(conv["factor"]))
+                        d2 = d * factor
                     except Exception as exc:
                         failures.append({"step": "convert", "field": field, "row": id_label(i), "error": str(exc)})
                         continue
-                    df.at[i, conv_col] = fmt_decimal(d2)
+                    df.at[i, conv_col] = fmt_dec(d2)
+                    # 反向换算验证（可逆性）
+                    try:
+                        back = d2 / factor
+                        rt = (back == d)
+                    except Exception:
+                        rt = False
+                    roundtrip_ok = roundtrip_ok and rt
                     log_change(i, field, f"{v} {fc.get('unit', '')}",
-                               f"{fmt_decimal(d2)} {conv['unit']}", "unit_convert",
+                               f"{fmt_dec(d2)} {conv['unit']}", "unit_convert",
                                f"conv-{field}", f"{fc.get('basis', '')}; factor={conv['factor']}")
                     n_conv += 1
-                qmin, qmax = fc.get("qc_min"), fc.get("qc_max")
-                if (qmin is not None and d < Decimal(str(qmin))) or \
-                   (qmax is not None and d > Decimal(str(qmax))):
-                    flag_col = f"flag_{field}"
-                    if flag_col not in df.columns:
-                        df[flag_col] = ""
-                    df.at[i, flag_col] = f"out_of_range({fmt_decimal(d)}, {qmin}..{qmax})"
-                    log_change(i, field, v, v, "qc_flag", f"qc-{field}",
-                               f"{fc.get('basis', '')}; qc_min={qmin} qc_max={qmax}")
-                    n_flag += 1
-            rules.append({"rule_id": f"num-{field}", "field": field, "action": "numeric_parse",
-                          "params": f"unit={fc.get('unit')} thousands={thousands!r}",
-                          "basis": fc.get("basis", ""), "affected_rows": n_parse_err, "table": name})
-            if fc.get("convert_to"):
-                conv = fc["convert_to"]
-                rules.append({"rule_id": f"conv-{field}", "field": field, "action": "unit_convert",
-                              "params": f"{fc.get('unit')} -> {conv['unit']} factor={conv['factor']}",
-                              "basis": fc.get("basis", ""), "affected_rows": n_conv, "table": name})
-            rules.append({"rule_id": f"qc-{field}", "field": field, "action": "qc_flag",
-                          "params": f"qc_min={fc.get('qc_min')} qc_max={fc.get('qc_max')}",
-                          "basis": fc.get("basis", ""), "affected_rows": n_flag, "table": name})
+            fm = table_metrics["fields"].setdefault(field, {})
+            fm["parse_errors"] = n_parse_err
+            fm["conversions"] = None
+            if conv and unit_ok:
+                fm["conversions"] = {"from_unit": fc.get("unit"), "to_unit": conv["unit"],
+                                     "factor": str(conv["factor"]), "n": n_conv,
+                                     "roundtrip_ok": bool(roundtrip_ok)}
+            elif conv and not unit_ok:
+                fm["conversions"] = {"from_unit": fc.get("unit"), "to_unit": conv["unit"],
+                                     "factor": str(conv["factor"]), "n": 0, "roundtrip_ok": None,
+                                     "skipped": "unit_uncertain"}
+            if lod_substitutions.get(field):
+                fm["lod_substitutions"] = lod_substitutions[field]
+            rules.append({"table": name, "rule_id": f"num-{field}", "field": field, "action": "numeric_parse",
+                          "params": f"unit={fc.get('unit')} thousands={thousands!r} decimal_comma={decimal_comma}",
+                          "basis": fc.get("basis", ""), "affected_rows": n_parse_err})
+            if conv and unit_ok:
+                rules.append({"table": name, "rule_id": f"conv-{field}", "field": field, "action": "unit_convert",
+                              "params": f"{fc.get('unit')} -> {conv['unit']} factor={conv['factor']} roundtrip_ok={roundtrip_ok}",
+                              "basis": fc.get("basis", ""), "affected_rows": n_conv})
 
-        # 3) 去重
+        # ---- 3) 日期解析（ISO 化；歧义不猜）
+        for field, fc in fields.items():
+            if field not in df.columns or fc.get("kind") != "date":
+                continue
+            fmts = fc.get("date_formats") or [
+                "%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%Y%m%d",
+                "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y/%m/%d %H:%M:%S",
+                "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y", "%m-%d-%Y",
+            ]
+            iso_col, flag_col = f"{field}__iso", f"{field}__date_flag"
+            df[iso_col] = ""
+            df[flag_col] = ""
+            n_ok = n_amb = n_bad = 0
+            for i, v in enumerate(df[field]):
+                if df.at[i, f"{field}__missing_type"]:
+                    continue
+                sv = str(v).strip()
+                results = set()
+                for f in fmts:
+                    try:
+                        results.add(datetime.strptime(sv, f).isoformat())
+                    except ValueError:
+                        pass
+                try:
+                    results.add(datetime.fromisoformat(sv.replace("Z", "+00:00")).isoformat())
+                except ValueError:
+                    pass
+                if len(results) == 1:
+                    r = next(iter(results))
+                    df.at[i, iso_col] = r
+                    n_ok += 1
+                    log_change(i, field, sv, r, "date_normalize", f"date-{field}", fc.get("basis", ""))
+                elif len(results) > 1:
+                    df.at[i, flag_col] = "date_ambiguous:" + "|".join(sorted(results)[:3])
+                    n_amb += 1
+                    log_change(i, field, sv, sv, "date_ambiguous", f"date-{field}",
+                               f"{fc.get('basis', '')}; 多格式可解析且结果不同，保持原值不猜")
+                else:
+                    df.at[i, flag_col] = "date_unparsed"
+                    n_bad += 1
+                    log_change(i, field, sv, sv, "date_unparsed", f"date-{field}", fc.get("basis", ""))
+            fm = table_metrics["fields"].setdefault(field, {})
+            fm["date"] = {"parsed": n_ok, "ambiguous": n_amb, "unparsed": n_bad}
+            rules.append({"table": name, "rule_id": f"date-{field}", "field": field, "action": "date_normalize",
+                          "params": f"formats={len(fmts)} parsed={n_ok} ambiguous={n_amb} unparsed={n_bad}",
+                          "basis": fc.get("basis", ""), "affected_rows": n_ok})
+
+        # ---- 4) 去重（近似主键 + 组内冲突）
         if dedupe_cfg:
             keys = [k for k in dedupe_cfg.get("keys", []) if k in df.columns]
             if keys:
                 norm_flags = dedupe_cfg.get("key_norm", ["strip", "casefold", "fullwidth"])
-                df["__key_norm__"] = [
-                    "|".join(normalize_key(str(df.at[i, k]), norm_flags) for k in keys)
-                    for i in range(len(df))
-                ]
+                remove_chars = dedupe_cfg.get("remove_chars", [])
                 keep_rule = dedupe_cfg.get("keep", "most_complete")
-                groups = {}
-                order = []
+                basis = dedupe_cfg.get("basis", "")
+
+                def row_base_key(i):
+                    return "|".join(normalize_key(df.at[i, k], norm_flags, remove_chars) for k in keys)
+
+                # 可选时间窗聚类：time_field 为已解析为 ISO 的日期字段
+                time_field = dedupe_cfg.get("time_field")
+                time_window = dedupe_cfg.get("time_window_seconds")
+                group_of = {}
+                group_counter = 0
+                if time_field and time_window is not None and time_field in df.columns \
+                        and f"{time_field}__iso" in df.columns:
+                    win = float(time_window)
+                    buckets = {}
+                    for i in range(len(df)):
+                        buckets.setdefault(row_base_key(i), []).append(i)
+                    for bk, idxs in buckets.items():
+                        timed = []
+                        for i in idxs:
+                            iso = df.at[i, f"{time_field}__iso"]
+                            try:
+                                t = datetime.fromisoformat(iso).timestamp()
+                            except Exception:
+                                t = None
+                            timed.append((t, i))
+                        timed.sort(key=lambda x: (x[0] is None, x[0] if x[0] is not None else 0, x[1]))
+                        anchor = None
+                        for t, i in timed:
+                            if anchor is None or t is None or (t - anchor) > win:
+                                group_counter += 1
+                                anchor = t
+                            group_of[i] = f"{bk}#w{group_counter}"
+                else:
+                    for i in range(len(df)):
+                        group_of[i] = row_base_key(i)
+                groups, order = {}, []
                 for i in range(len(df)):
-                    k = df.at[i, "__key_norm__"]
-                    if k not in groups:
-                        groups[k] = []
-                        order.append(k)
-                    groups[k].append(i)
+                    g = group_of[i]
+                    if g not in groups:
+                        groups[g] = []
+                        order.append(g)
+                    groups[g].append(i)
+                df["__key_norm__"] = [group_of[i] for i in range(len(df))]
                 n_groups = 0
-                for k in order:
-                    idxs = groups[k]
+                n_conflicts = 0
+                for g in order:
+                    idxs = groups[g]
                     if len(idxs) == 1:
                         continue
                     n_groups += 1
                     if keep_rule == "most_complete":
                         def score(i):
                             return sum(1 for c in fields
-                                       if c in df.columns and not c.startswith("__")
-                                       and df.at[i, c] not in ("", None))
-                        keeper = max(idxs, key=score)
-                    elif keep_rule == "first":
-                        keeper = idxs[0]
+                                       if c in df.columns and df.at[i, c] not in ("", None))
+                        keeper = max(idxs, key=score)  # max() 并列时取先出现者
                     elif keep_rule == "last":
                         keeper = idxs[-1]
-                    else:
+                    else:  # first
                         keeper = idxs[0]
+                    # 组内字段冲突检测（数值字段按数值等价比较：12.5 == 12.500 不算冲突）
+                    compare_fields = dedupe_cfg.get("compare_fields") or [
+                        f for f in fields if f in df.columns and f not in keys]
+                    for f in compare_fields:
+                        if f not in df.columns:
+                            continue
+                        def _cval(i):
+                            raw_v = str(df.at[i, f]).strip()
+                            if fields.get(f, {}).get("kind") == "number" and raw_v != "":
+                                d_, e_ = parse_decimal(raw_v, fields[f].get("thousands"),
+                                                       bool(fields[f].get("decimal_comma", False)))
+                                if d_ is not None:
+                                    return fmt_dec(d_)
+                            return raw_v
+                        vals = [_cval(i) for i in idxs]
+                        distinct = sorted(set(vals))
+                        if len(distinct) > 1:
+                            n_conflicts += 1
+                            conflict_rows.append({
+                                "table": name, "group_key": g, "field": f,
+                                "values_json": json.dumps(vals, ensure_ascii=False),
+                                "distinct_values_json": json.dumps(distinct, ensure_ascii=False),
+                                "kept_row": id_label(keeper), "kept_value": str(df.at[keeper, f]),
+                                "decision": f"kept_row_by_{keep_rule}",
+                                "needs_review": "yes" if all(v != "" for v in distinct) else "no",
+                                "basis": basis,
+                            })
                     for i in idxs:
                         if i == keeper:
-                            log_change(i, "__dedupe__", f"group={k}", "keep", "dedupe_keep",
-                                       "dedupe", dedupe_cfg.get("basis", ""))
+                            log_change(i, "__dedupe__", f"group={g}", "keep", "dedupe_keep", "dedupe", basis)
                         else:
-                            dropped_rows.append({"row_id": id_label(i), "internal_id": rid(i),
-                                                "table": name, "group_key": k,
-                                                "duplicate_of": id_label(keeper), "reason": "duplicate",
-                                                "keep_rule": keep_rule})
-                rules.append({"rule_id": "dedupe", "field": ",".join(keys), "action": "deduplicate",
-                              "params": f"keys={keys} keep={keep_rule} norm={norm_flags}",
-                              "basis": dedupe_cfg.get("basis", ""),
-                              "affected_rows": n_groups, "table": name})
-                drop_ids = [d["internal_id"] for d in dropped_rows if d["table"] == name]
+                            dropped_rows.append({"row_id": id_label(i), "internal_id": rid(i), "table": name,
+                                                 "group_key": g, "duplicate_of": id_label(keeper),
+                                                 "reason": "duplicate", "keep_rule": keep_rule, "basis": basis})
+                rules.append({"table": name, "rule_id": "dedupe", "field": ",".join(keys),
+                              "action": "deduplicate",
+                              "params": f"keys={keys} keep={keep_rule} norm={norm_flags} remove={remove_chars} time_window={time_window}",
+                              "basis": basis, "affected_rows": n_groups})
+                table_metrics["duplicates"]["groups"] = n_groups
+                table_metrics["duplicates"]["conflicts"] = n_conflicts
+                drop_ids = [d["internal_id"] for d in dropped_rows if d["table"] == name and d["reason"] == "duplicate"]
+                table_metrics["duplicates"]["dropped_rows"] = len(drop_ids)
                 df = df[~df["__row_id__"].isin(drop_ids)].reset_index(drop=True)
 
-        # 4) 统计口径（描述性，仅基于清洗后非缺失记录）
-        stats = []
+        # ---- 5) 异常值 / QC 决策（物理上下限 + IQR + MAD）
+        outlier_drop_ids = []
         for field, fc in fields.items():
-            if fc.get("kind") == "number" and f"{field}__num" in df.columns:
-                vals = []
-                for v in df[f"{field}__num"]:
-                    if v == "":
-                        continue
-                    try:
-                        vals.append(float(Decimal(v)))
-                    except Exception:
-                        continue
-                if vals:
-                    stats.append({
-                        "field": field, "unit": fc.get("unit", ""),
-                        "n_valid": len(vals),
-                        "n_missing": int((df[f"{field}__missing_type"] != "").sum()) if f"{field}__missing_type" in df.columns else 0,
-                        "mean": round(sum(vals) / len(vals), 10),
-                        "median": round(sorted(vals)[len(vals) // 2], 10) if vals else None,
-                        "min": min(vals), "max": max(vals), "sum": round(sum(vals), 10),
-                        "assumption": "基于清洗后非缺失记录; 未填补; 未推断总体参数",
-                    })
+            if field not in df.columns or fc.get("kind") != "number":
+                continue
+            ocfg = normalize_outlier_cfg(fc, warnings, field)
+            if ocfg.get("_downgraded"):
+                uncertainties.append({"field": field, "issue": "outlier_decision_downgraded",
+                                      "detail": "配置要求 drop/winsorize 但无 basis_authorization（工单授权），已降级为 flag"})
+            num_col = f"{field}__num"
+            vals_map = {}
+            for i, v in enumerate(df[num_col]):
+                if v == "":
+                    continue
+                try:
+                    vals_map[i] = Decimal(v)
+                except InvalidOperation:
+                    continue
+            vals = list(vals_map.values())
+            if not vals:
+                fm = table_metrics["fields"].setdefault(field, {})
+                fm["outliers"] = {"flagged": 0, "dropped": 0, "winsorized": 0}
+                continue
+            q1 = quantile_dec(vals, Decimal("0.25"))
+            q3 = quantile_dec(vals, Decimal("0.75"))
+            iqr = q3 - q1
+            k = ocfg["iqr_k"]
+            lo_f, hi_f = q1 - k * iqr, q3 + k * iqr
+            med = median_dec(vals)
+            mads = [abs(x - med) for x in vals]
+            mad = median_dec(mads)
+            qmin = Decimal(str(fc["qc_min"])) if fc.get("qc_min") is not None else None
+            qmax = Decimal(str(fc["qc_max"])) if fc.get("qc_max") is not None else None
+            decision = ocfg["decision"]
+            auth = ocfg["basis_authorization"]
+            methods_enabled = ocfg["methods"]
+            flag_col = f"flag_{field}"
+            if flag_col not in df.columns:
+                df[flag_col] = ""
+            clean_col = f"{field}__clean"
+            df[clean_col] = df[num_col]
+            wins_col = f"{field}__winsorized"
+            df[wins_col] = ""
+            flagged = dropped_n = wins_n = 0
+            for i, x in vals_map.items():
+                trig = []
+                crit = []
+                if "bounds" in methods_enabled:
+                    if (qmin is not None and x < qmin) or (qmax is not None and x > qmax):
+                        trig.append("bounds")
+                        crit.append(f"bounds[{fmt_dec(qmin) if qmin is not None else '-inf'},{fmt_dec(qmax) if qmax is not None else '+inf'}]")
+                if "iqr" in methods_enabled and iqr > 0:
+                    if x < lo_f or x > hi_f:
+                        trig.append("iqr")
+                        crit.append(f"iqr[{fmt_dec(lo_f)},{fmt_dec(hi_f)}]")
+                if "mad" in methods_enabled and mad > 0:
+                    mz = Decimal("0.6745") * (x - med) / mad
+                    if abs(mz) > ocfg["mad_threshold"]:
+                        trig.append("mad")
+                        crit.append(f"mad_z={fmt_dec(mz.quantize(Decimal('0.01')))}")
+                if not trig:
+                    continue
+                flagged += 1
+                flag_col = f"flag_{field}"
+                df.at[i, flag_col] = "outlier(" + ";".join(trig) + ")"
+                rationale = f"触发 {';'.join(trig)} 判据；"
+                if decision == "flag":
+                    rationale += "默认仅标记、保留原值（不删除不盖帽）"
+                elif decision == "drop":
+                    rationale += f"按工单授权剔除（授权: {auth}）"
+                elif decision == "winsorize":
+                    rationale += f"按工单授权盖帽（授权: {auth}）"
+                outlier_rows.append({
+                    "table": name, "row_id": id_label(i), "field": field,
+                    "raw_value": str(df.at[i, field]), "numeric_value": fmt_dec(x),
+                    "methods": ";".join(trig), "criterion": ";".join(crit),
+                    "decision": decision, "rationale": rationale,
+                    "basis": f"{fc.get('basis', '')}; outliers.basis={ocfg.get('basis', '')}",
+                })
+                if decision == "drop":
+                    outlier_drop_ids.append(rid(i))
+                    dropped_n += 1
+                    dropped_rows.append({"row_id": id_label(i), "internal_id": rid(i), "table": name,
+                                         "group_key": "", "duplicate_of": "",
+                                         "reason": f"outlier:{field}", "keep_rule": "", "basis": auth})
+                    log_change(i, field, fmt_dec(x), "", "outlier_drop", f"outlier-{field}",
+                               f"{auth}; 判据={'/'.join(trig)}")
+                elif decision == "winsorize":
+                    lows = []
+                    highs = []
+                    if "bounds" in trig:
+                        if qmin is not None:
+                            lows.append(qmin)
+                        if qmax is not None:
+                            highs.append(qmax)
+                    if "iqr" in trig:
+                        if x < lo_f:
+                            lows.append(lo_f)
+                        if x > hi_f:
+                            highs.append(hi_f)
+                    clipped = x
+                    if lows:
+                        clipped = max(clipped, max(lows))
+                    if highs:
+                        clipped = min(clipped, min(highs))
+                    df.at[i, wins_col] = fmt_dec(clipped)
+                    df.at[i, clean_col] = fmt_dec(clipped)
+                    wins_n += 1
+                    log_change(i, field, fmt_dec(x), fmt_dec(clipped), "winsorize", f"outlier-{field}",
+                               f"{auth}; 判据={'/'.join(trig)}")
+            if dropped_n:
+                df = df[~df["__row_id__"].isin(outlier_drop_ids)].reset_index(drop=True)
+            fm = table_metrics["fields"].setdefault(field, {})
+            fm["outliers"] = {"flagged": flagged, "dropped": dropped_n, "winsorized": wins_n}
+            rules.append({"table": name, "rule_id": f"qc-{field}", "field": field, "action": "outlier_qc",
+                          "params": f"methods={methods_enabled} qc_min={fc.get('qc_min')} qc_max={fc.get('qc_max')} "
+                                    f"iqr_k={fmt_dec(k)} mad_threshold={fmt_dec(ocfg['mad_threshold'])} decision={decision}",
+                          "basis": f"{fc.get('basis', '')}; outliers.basis={ocfg.get('basis', '')}",
+                          "affected_rows": flagged})
 
-        # ---- Step C: 写清洗表
+        # ---- 6) 描述性统计（仅清洗后非缺失有效记录；不推断总体）
+        for field, fc in fields.items():
+            if fc.get("kind") != "number" or f"{field}__num" not in df.columns:
+                continue
+            clean_col = f"{field}__clean"
+            use_col = clean_col if clean_col in df.columns else f"{field}__num"
+            vals = []
+            for v in df[use_col]:
+                if v == "":
+                    continue
+                try:
+                    vals.append(Decimal(v))
+                except InvalidOperation:
+                    continue
+            fm = table_metrics["fields"].setdefault(field, {})
+            if vals:
+                total = sum(vals, Decimal(0))
+                n = len(vals)
+                mean = total / Decimal(n)
+                med = median_dec(vals)
+                if n >= 2:
+                    var = sum(((x - mean) ** 2 for x in vals), Decimal(0)) / Decimal(n - 1)
+                    std_s = var.sqrt()
+                    std_s_str = fmt_dec(std_s)
+                else:
+                    std_s_str = None
+                fm["stats"] = {
+                    "n_valid": n, "n_missing": fm.get("missing", {}).get("count", 0),
+                    "mean": fmt_dec(round_stat(mean)), "median": fmt_dec(round_stat(med)),
+                    "min": fmt_dec(min(vals)), "max": fmt_dec(max(vals)),
+                    "sum": fmt_dec(total), "std_sample": (fmt_dec(round_stat(std_s)) if std_s_str else None),
+                    "unit": fc.get("unit", ""),
+                    "assumption": "基于清洗后非缺失有效记录；未填补；未对聚合表推断总体参数",
+                }
+            else:
+                fm["stats"] = {"n_valid": 0, "n_missing": fm.get("missing", {}).get("count", 0),
+                               "mean": None, "median": None, "min": None, "max": None,
+                               "sum": None, "std_sample": None, "unit": fc.get("unit", ""),
+                               "assumption": "无有效数值记录"}
+
+        # ---- 7) 最终行数、缺失率、质量指标
+        n_out = len(df)
+        table_metrics["rows_out"] = n_out
+        table_metrics["cols_out"] = len([c for c in df.columns if not c.startswith("__")])
+        table_metrics["dropped_rows"] = len([d for d in dropped_rows if d["table"] == name])
+        table_metrics["outliers_total"] = len([o for o in outlier_rows if o["table"] == name])
+        for field, fm in table_metrics["fields"].items():
+            if "missing" in fm:
+                cnt = fm["missing"]["count"]
+                fm["missing"]["rate_pct"] = f"{(cnt / n_out * 100):.2f}" if n_out else "0.00"
+            if "outliers" in fm and fm["outliers"]["flagged"] == 0:
+                fm["outliers"] = {"flagged": 0, "dropped": 0, "winsorized": 0}
+
+        # ---- 8) 写清洗表
         clean_cols = [c for c in df.columns if not c.startswith("__")]
         clean_path = out / f"cleaned_{name}.csv"
         df[clean_cols].to_csv(clean_path, index=False, encoding="utf-8")
         log(f"清洗表已写: {clean_path} ({len(df)} 行)")
 
-        # ---- Step D: 质量报告（数字全部由本脚本计算）
-        report = _build_report(case_id, name, n_rows_in, len(df), fields, df, stats,
-                               dropped_rows, change_log, rules, charts_cfg, failures)
-        report_path = out / "quality_report.md"
-        report_path.write_text(report, encoding="utf-8")
+        # ---- 9) 图表（数据来自清洗表）
+        chart_infos = _make_charts(df, charts_cfg, out / "charts", name)
+        table_metrics["charts"] = chart_infos
 
-        # ---- Step E: 图表（数据来自清洗表）
-        _make_charts(df, charts_cfg, out / "charts", name)
+        all_metrics["tables"][name] = table_metrics
 
-        # ---- Step F: 对账断言
-        _reconcile(out, name, df, clean_path, report, dropped_rows)
+    # ---- Step C: 汇总与公共产出物
+    summary = {
+        "rows_in": sum(t["rows_in"] for t in all_metrics["tables"].values()),
+        "rows_out": sum(t["rows_out"] for t in all_metrics["tables"].values()),
+        "missing_cells": sum(f.get("missing", {}).get("count", 0)
+                             for t in all_metrics["tables"].values() for f in t["fields"].values()),
+        "parse_errors": sum(f.get("parse_errors", 0)
+                            for t in all_metrics["tables"].values() for f in t["fields"].values()),
+        "outliers_flagged": sum(t["outliers_total"] for t in all_metrics["tables"].values()),
+        "duplicates_dropped": sum(t["duplicates"]["dropped_rows"] for t in all_metrics["tables"].values()),
+        "conflicts": len(conflict_rows),
+        "cell_changes": len(change_log),
+    }
+    all_metrics["summary"] = summary
 
-    # ---- Step G: 公共产出物
     _write_csv(out / "rules.csv",
                ["table", "rule_id", "field", "action", "params", "basis", "affected_rows"], rules)
     _write_csv(out / "change_log.csv",
                ["row_id", "table", "field", "raw_value", "new_value", "action", "rule_id", "basis"], change_log)
     _write_csv(out / "dropped.csv",
-               ["row_id", "table", "group_key", "duplicate_of", "reason", "keep_rule"], dropped_rows)
-    _write_result_json(out, case_id, failures, rules, change_log, dropped_rows)
-    _write_run_log(out, cfg, workorder, failures)
+               ["row_id", "table", "group_key", "duplicate_of", "reason", "keep_rule", "basis"], dropped_rows)
+    _write_csv(out / "outliers.csv",
+               ["table", "row_id", "field", "raw_value", "numeric_value", "methods", "criterion",
+                "decision", "rationale", "basis"], outlier_rows)
+    _write_csv(out / "conflicts.csv",
+               ["table", "group_key", "field", "values_json", "distinct_values_json", "kept_row",
+                "kept_value", "decision", "needs_review", "basis"], conflict_rows)
+    _write_csv(out / "quality_issues.csv",
+               ["table", "field", "issue_type", "count", "rate_pct", "action", "basis"],
+               _build_quality_issues(all_metrics, fields, dropped_rows, conflict_rows, outlier_rows, change_log))
 
-    log("流水线完成。请人工核对: quality_report.md 数字、change_log 依据、result.json 字段完整性。")
+    # 质量报告（内嵌机器可读指标块）+ report_metrics.json
+    report_text = _build_report(all_metrics, fields, failures, warnings, uncertainties)
+    (out / "quality_report.md").write_text(report_text, encoding="utf-8")
+    (out / "report_metrics.json").write_text(
+        json.dumps(all_metrics, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+
+    # 真实对账：重读清洗表重算并比对报告内嵌指标 + report_metrics.json
+    recon = reconcile_outputs(out, all_metrics)
+    (out / "report_reconciliation.json").write_text(
+        json.dumps(recon, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+    if recon["all_match"]:
+        log(f"报告-表格对账通过 ({recon['n_checks']} 项检查)")
+    else:
+        log(f"警告: 对账不一致 {recon['mismatches']}")
+
+    # 结果与证据
+    _write_result_json(out, case_id, failures, uncertainties, summary, input_info, change_log, all_metrics)
+    _write_evidence_manifest(out, case_id, input_info)
+    _write_run_manifest(out, cfg, workorder, failures, seed, t0, warnings)
+
+    if strict and not recon["all_match"]:
+        log("--strict: 对账不一致，退出码 4")
+        return 4
+    log("流水线完成。")
     return 0
 
 
-def _build_report(case_id, name, n_in, n_out, fields, df, stats, dropped, changes, rules, charts, failures):
+# ============================================================ 指标清单 / 报告
+
+def _build_quality_issues(metrics, fields, dropped, conflicts, outliers, changes) -> list:
+    rows = []
+    for tname, t in metrics["tables"].items():
+        for field, fm in t["fields"].items():
+            basis = fields.get(field, {}).get("basis", "")
+            if "missing" in fm:
+                m = fm["missing"]
+                rows.append({"table": tname, "field": field, "issue_type": "missing_total",
+                             "count": m["count"], "rate_pct": m["rate_pct"],
+                             "action": "标注缺失类型，不填补", "basis": basis})
+                for typ, cnt in (m.get("by_type") or {}).items():
+                    rows.append({"table": tname, "field": field,
+                                 "issue_type": f"missing:{typ}", "count": cnt,
+                                 "rate_pct": m["rate_pct"], "action": "missing_mark", "basis": basis})
+            if fm.get("parse_errors"):
+                rows.append({"table": tname, "field": field, "issue_type": "parse_error",
+                             "count": fm["parse_errors"], "rate_pct": "",
+                             "action": "保留原值并 flag parse_error", "basis": basis})
+            if "outliers" in fm and fm["outliers"]["flagged"]:
+                rows.append({"table": tname, "field": field, "issue_type": "outlier_flagged",
+                             "count": fm["outliers"]["flagged"], "rate_pct": "",
+                             "action": f"outliers.csv 记录判据与决策", "basis": basis})
+            if fm.get("conversions") and fm["conversions"].get("n"):
+                c = fm["conversions"]
+                rows.append({"table": tname, "field": field, "issue_type": "unit_converted",
+                             "count": c["n"], "rate_pct": "",
+                             "action": f"{c['from_unit']}->{c['to_unit']} factor={c['factor']} roundtrip_ok={c['roundtrip_ok']}",
+                             "basis": basis})
+            if fm.get("date") and fm["date"].get("parsed"):
+                rows.append({"table": tname, "field": field, "issue_type": "date_normalized",
+                             "count": fm["date"]["parsed"], "rate_pct": "",
+                             "action": "ISO 化；原值保留", "basis": basis})
+        rows.append({"table": tname, "field": "*", "issue_type": "duplicate_groups",
+                     "count": t["duplicates"]["groups"], "rate_pct": "",
+                     "action": "按主键规范化分组；保留规则见 rules.csv", "basis": ""})
+    return rows
+
+
+def _build_report(metrics, fields, failures, warnings, uncertainties) -> str:
     L = []
-    L.append(f"# 数据质量报告 — {case_id} / 表 {name}\n")
-    L.append(f"> 本报告中全部数字由 run_cleaning.py 从清洗表计算生成，未手写。")
-    L.append(f"> 生成时间: {datetime.now().isoformat(timespec='seconds')}\n")
+    L.append(f"# 数据质量报告 — {metrics['case_id']}\n")
+    L.append(f"> Skill 版本: {SKILL_VERSION}。本报告全部数字由 run_cleaning.py 从清洗表计算生成；"
+             "报告内嵌的机器可读指标块与 report_metrics.json 同源，并由 reconcile 重算核对。\n")
+    s = metrics["summary"]
     L.append("## 1. 总览\n")
-    L.append(f"- 输入行数: {n_in}")
-    L.append(f"- 输出行数: {n_out}（差值 = 去重/剔除行数）")
-    L.append(f"- 列数: {len([c for c in df.columns if not c.startswith('__')])}")
-    L.append(f"- 单元格改动记录数: {len(changes)}")
-    L.append(f"- 被移除行数: {len([d for d in dropped if d['table'] == name])}")
-    L.append(f"- 失败/警告数: {len(failures)}\n")
-    L.append("## 2. 字段级问题清单\n")
-    L.append("| 字段 | 缺失条数 | 缺失率 | 解析失败 | 越界标记 | 说明 |")
-    L.append("|---|---|---|---|---|---|")
-    for field, fc in fields.items():
-        if field not in df.columns:
-            L.append(f"| {field} | — | — | — | — | 字段不在表中 |")
-            continue
-        mcol, ecol, fcol = f"{field}__missing_type", f"{field}__parse_flag", f"flag_{field}"
-        n_miss = int((df[mcol] != "").sum()) if mcol in df.columns else 0
-        n_err = int((df[ecol] != "").sum()) if ecol in df.columns else 0
-        n_flag = int((df[fcol] != "").sum()) if fcol in df.columns else 0
-        rate = f"{n_miss / max(n_out, 1) * 100:.2f}%" if n_out else "0%"
-        L.append(f"| {field} | {n_miss} | {rate} | {n_err} | {n_flag} | {fc.get('note', '')} |")
-    L.append("\n## 3. 重复记录\n")
-    nd = len([d for d in dropped if d["table"] == name and d["reason"] == "duplicate"])
-    L.append(f"- 重复组数(被移除行数): {nd}；明细见 dropped.csv。\n")
-    L.append("## 4. 转换与规则\n")
-    L.append(f"- 规则条数: {len([r for r in rules if r['table'] == name])}；明细见 rules.csv（含依据定位）。\n")
-    L.append("## 5. 描述性统计（仅清洗后非缺失记录；不推断总体）\n")
-    if stats:
-        L.append("| 字段 | n | 均值 | 中位数 | 最小 | 最大 | 合计 | 单位 |")
+    L.append(f"- 输入行数: {s['rows_in']}")
+    L.append(f"- 输出行数: {s['rows_out']}")
+    L.append(f"- 缺失单元格: {s['missing_cells']}")
+    L.append(f"- 解析失败: {s['parse_errors']}")
+    L.append(f"- 异常标记: {s['outliers_flagged']}")
+    L.append(f"- 去重移除行: {s['duplicates_dropped']}")
+    L.append(f"- 组内冲突字段数: {s['conflicts']}")
+    L.append(f"- 单元格改动记录数: {s['cell_changes']}\n")
+    for tname, t in metrics["tables"].items():
+        L.append(f"## 表 {tname}\n")
+        L.append(f"- 行数: 输入 {t['rows_in']} -> 输出 {t['rows_out']}；列数: 输入 {t['cols_in']} -> 输出 {t['cols_out']}")
+        L.append(f"- 重复组: {t['duplicates']['groups']}；去重移除: {t['duplicates']['dropped_rows']}；"
+                 f"冲突字段: {t['duplicates']['conflicts']}；异常标记: {t['outliers_total']}\n")
+        L.append("### 字段级问题清单\n")
+        L.append("| 字段 | 缺失条数 | 缺失率% | 缺失类型分布 | 解析失败 | 异常标记 | 换算 | 处理动作 |")
         L.append("|---|---|---|---|---|---|---|---|")
-        for s in stats:
-            L.append(f"| {s['field']} | {s['n_valid']} | {s['mean']} | {s['median']} | {s['min']} | {s['max']} | {s['sum']} | {s['unit']} |")
-        L.append("\n统计假设: 均值/合计仅基于清洗后非缺失有效记录；未做缺失填补；未对聚合表推断总体统计量。")
-    L.append("\n## 6. 图表\n")
-    if charts:
-        for ch in charts:
-            L.append(f"- {ch.get('out', '')}: {ch.get('title', '')}（类型 {ch.get('type', '')}；数据来自 cleaned_{name}.csv）")
-    else:
-        L.append("- 本案例未配置图表。")
-    L.append("\n## 7. 失败与待确认\n")
+        for field, fm in t["fields"].items():
+            m = fm.get("missing", {})
+            bt = ";".join(f"{k}:{v}" for k, v in (m.get("by_type") or {}).items()) or "-"
+            o = fm.get("outliers", {})
+            conv = fm.get("conversions")
+            conv_s = f"{conv['from_unit']}->{conv['to_unit']} n={conv['n']} rt={conv['roundtrip_ok']}" if conv else "-"
+            L.append(f"| {field} | {m.get('count', 0)} | {m.get('rate_pct', '0.00')} | {bt} | "
+                     f"{fm.get('parse_errors', 0)} | {o.get('flagged', 0)} | {conv_s} | "
+                     f"{fields.get(field, {}).get('note', '见 rules.csv')} |")
+        L.append("\n### 描述性统计（仅清洗后非缺失记录；不推断总体）\n")
+        L.append("| 字段 | n | 均值 | 中位数 | 最小 | 最大 | 合计 | 样本标准差 | 单位 |")
+        L.append("|---|---|---|---|---|---|---|---|---|")
+        for field, fm in t["fields"].items():
+            st = fm.get("stats")
+            if st:
+                L.append(f"| {field} | {st['n_valid']} | {st['mean']} | {st['median']} | {st['min']} | "
+                         f"{st['max']} | {st['sum']} | {st['std_sample']} | {st['unit']} |")
+        L.append(f"\n统计假设: 基于清洗后非缺失有效记录；未做缺失填补；未对聚合表推断总体统计量。\n")
+        L.append("### 图表\n")
+        if t["charts"]:
+            for ch in t["charts"]:
+                L.append(f"- {ch['file']}: {ch['title']}（类型 {ch['type']}，数据来自 cleaned_{tname}.csv，行数 {ch['rows']}）")
+        else:
+            L.append("- 本案例未配置图表。")
+        L.append("")
+    L.append("## 失败、警告与不确定性\n")
     if failures:
         for f in failures:
-            L.append(f"- [{f.get('step')}] {f.get('field', '')} {f.get('row', '')}: {f.get('error')}")
+            L.append(f"- [failure:{f.get('step')}] {f.get('field', '')} {f.get('row', '')}: {f.get('error')}")
     else:
-        L.append("- 无。")
-    L.append("\n## 8. 报告-表格一致性自检\n")
-    L.append("- 见 report_reconciliation.json（脚本自动对账）。人工复核要点：任意一个数字都能在 cleaned 表/dropped/change_log 中重算得到。")
+        L.append("- 失败: 无")
+    if warnings:
+        for w in warnings:
+            L.append(f"- [warning] {w}")
+    if uncertainties:
+        for u in uncertainties:
+            L.append(f"- [uncertainty:{u.get('issue')}] {u.get('field', '')}: {u.get('detail', '')}")
+    if not warnings and not uncertainties:
+        L.append("- 警告/不确定性: 无")
+    L.append("\n## 报告-表格一致性自检\n")
+    L.append("- 脚本重读清洗表重算行数、逐字段缺失数、解析失败数、异常数、统计量并与本报告内嵌指标块比对，"
+             "结果见 report_reconciliation.json。\n")
+    L.append("<<<REPORT_METRICS_JSON>>>")
+    L.append(json.dumps(metrics, ensure_ascii=False, sort_keys=True))
+    L.append("<<<END_REPORT_METRICS_JSON>>>")
     return "\n".join(L) + "\n"
 
 
-def _reconcile(out: Path, name: str, df, clean_path: Path, report_text: str, dropped_rows):
-    """重读清洗表，重算关键数字并与报告对照。"""
+# ============================================================ 对账（真实重算）
+
+def _extract_embedded_metrics(report_text: str):
+    a_tag, b_tag = "<<<REPORT_METRICS_JSON>>>", "<<<END_REPORT_METRICS_JSON>>>"
+    a = report_text.find(a_tag)
+    b = report_text.find(b_tag)
+    if a < 0 or b < 0 or b <= a:
+        raise ValueError("报告缺少内嵌指标块")
+    return json.loads(report_text[a + len(a_tag):b].strip())
+
+
+def reconcile_outputs(out: Path, metrics: dict) -> dict:
+    """重读清洗表/明细表重算关键指标，与 report_metrics.json 及报告内嵌指标逐项比对。"""
     import pandas as pd
 
+    checks = []
     mismatches = []
-    df2 = pd.read_csv(clean_path, dtype=str, na_filter=False, keep_default_na=False)
-    checks = {}
-    n_rows = len(df2)
-    checks["rows_out"] = n_rows
-    if f"table={name}" in report_text:  # 报告存在
-        pass
-    # 逐字段缺失数
-    for col in df2.columns:
-        if col.endswith("__missing_type"):
-            checks[f"missing[{col}]"] = int((df2[col] != "").sum())
-    # 去重行数
-    checks["dropped_rows"] = len([d for d in dropped_rows if d["table"] == name])
-    ok = True
-    for k, v in checks.items():
-        reported = _find_number(report_text, k, v)
-        if reported is None:
+
+    def add(metric: str, reported, recomputed):
+        r_norm = _norm_val(reported)
+        c_norm = _norm_val(recomputed)
+        ok = (r_norm == c_norm)
+        checks.append({"metric": metric, "reported": reported, "recomputed": recomputed,
+                       "match": ok})
+        if not ok:
+            mismatches.append({"metric": metric, "reported": reported, "recomputed": recomputed})
+
+    report_text = (out / "quality_report.md").read_text(encoding="utf-8")
+    embedded = _extract_embedded_metrics(report_text)
+    disk_metrics = json.loads((out / "report_metrics.json").read_text(encoding="utf-8"))
+    add("embedded_equals_metrics_file", embedded == disk_metrics, True)
+
+    dropped = pd.read_csv(out / "dropped.csv", dtype=str, na_filter=False, keep_default_na=False) \
+        if (out / "dropped.csv").exists() else pd.DataFrame(columns=["table", "reason"])
+    outliers = pd.read_csv(out / "outliers.csv", dtype=str, na_filter=False, keep_default_na=False) \
+        if (out / "outliers.csv").exists() else pd.DataFrame(columns=["table", "field", "decision"])
+    conflicts = pd.read_csv(out / "conflicts.csv", dtype=str, na_filter=False, keep_default_na=False) \
+        if (out / "conflicts.csv").exists() else pd.DataFrame(columns=["table"])
+
+    for tname, tm in disk_metrics["tables"].items():
+        clean_path = out / f"cleaned_{tname}.csv"
+        if not clean_path.exists():
+            add(f"tables.{tname}.exists", True, False)
             continue
-        if reported != v:
-            ok = False
-            mismatches.append({"metric": k, "report": reported, "recomputed": v})
-    result = {"table": name, "all_match": ok, "checks": checks, "mismatches": mismatches}
-    (out / "report_reconciliation.json").write_text(
-        json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    if not ok:
-        log(f"警告: 对账不一致 {mismatches}")
-    else:
-        log("报告-表格对账通过")
+        df2 = pd.read_csv(clean_path, dtype=str, na_filter=False, keep_default_na=False)
+        add(f"tables.{tname}.rows_out", tm["rows_out"], len(df2))
+        d_dup = int(((dropped["table"] == tname) & (dropped["reason"] == "duplicate")).sum()) if len(dropped) else 0
+        d_out = int(((dropped["table"] == tname) & (dropped["reason"].str.startswith("outlier"))).sum()) if len(dropped) else 0
+        add(f"tables.{tname}.dropped_duplicates", tm["duplicates"]["dropped_rows"], d_dup)
+        add(f"tables.{tname}.dropped_rows_total", tm["dropped_rows"], d_dup + d_out)
+        add(f"tables.{tname}.conflicts", tm["duplicates"]["conflicts"],
+            int((conflicts["table"] == tname).sum()) if len(conflicts) else 0)
+        add(f"tables.{tname}.outliers_total", tm["outliers_total"],
+            int((outliers["table"] == tname).sum()) if len(outliers) else 0)
+        for field, fm in tm["fields"].items():
+            mcol = f"{field}__missing_type"
+            if mcol in df2.columns:
+                recount = int((df2[mcol] != "").sum())
+                add(f"tables.{tname}.{field}.missing_count", fm.get("missing", {}).get("count", 0), recount)
+            pcol = f"{field}__parse_flag"
+            if pcol in df2.columns:
+                add(f"tables.{tname}.{field}.parse_errors", fm.get("parse_errors", 0),
+                    int((df2[pcol] != "").sum()))
+            st = fm.get("stats")
+            if st and f"{field}__num" in df2.columns:
+                use_col = f"{field}__clean" if f"{field}__clean" in df2.columns else f"{field}__num"
+                vals = []
+                for v in df2[use_col]:
+                    if v == "":
+                        continue
+                    try:
+                        vals.append(Decimal(v))
+                    except InvalidOperation:
+                        continue
+                add(f"tables.{tname}.{field}.stats.n_valid", st["n_valid"], len(vals))
+                if vals:
+                    total = sum(vals, Decimal(0))
+                    add(f"tables.{tname}.{field}.stats.sum", st["sum"], fmt_dec(total))
+                    add(f"tables.{tname}.{field}.stats.min", st["min"], fmt_dec(min(vals)))
+                    add(f"tables.{tname}.{field}.stats.max", st["max"], fmt_dec(max(vals)))
+                    add(f"tables.{tname}.{field}.stats.mean", st["mean"], fmt_dec(round_stat(total / Decimal(len(vals)))))
+                    add(f"tables.{tname}.{field}.stats.median", st["median"], fmt_dec(round_stat(median_dec(vals))))
+    return {"skill_version": SKILL_VERSION, "all_match": len(mismatches) == 0,
+            "n_checks": len(checks), "n_mismatch": len(mismatches),
+            "mismatches": mismatches, "checks": checks}
 
 
-def _find_number(text: str, key: str, default):
-    # 报告中的数字全部由脚本写入，这里仅对固定模板项做抽查（rows_out/dropped 等已在正文，缺失数在表格）
-    return None  # 模板数字与 checks 同源生成；对账核心是重算值记录在 reconciliation 中供人工比对
+def _norm_val(v):
+    """对账比较用规范化：数值字符串按 Decimal 去尾零比较，其余按等值。"""
+    if isinstance(v, bool) or v is None:
+        return v
+    if isinstance(v, (int, float)):
+        try:
+            return fmt_dec(Decimal(str(v)))
+        except InvalidOperation:
+            return str(v)
+    s = str(v).strip()
+    try:
+        return fmt_dec(Decimal(s))
+    except InvalidOperation:
+        return s
 
+
+# ============================================================ 图表
 
 def _make_charts(df, charts_cfg, charts_dir: Path, name: str):
+    infos = []
+    if not charts_cfg:
+        return infos
     try:
         import pandas as pd
         import matplotlib
@@ -554,10 +1266,9 @@ def _make_charts(df, charts_cfg, charts_dir: Path, name: str):
         import matplotlib.pyplot as plt
     except Exception as exc:
         log(f"matplotlib 不可用，跳过图表: {exc}")
-        return
+        return infos
     try:
         plt.rcParams["axes.unicode_minus"] = False
-        # 自动挑选可用的 CJK 字体，避免中文标签豆腐块；找不到则回退默认
         from matplotlib import font_manager
         candidates = ["Noto Sans CJK SC", "Noto Sans CJK", "WenQuanYi Zen Hei",
                       "SimHei", "Microsoft YaHei", "PingFang SC", "Source Han Sans SC"]
@@ -569,10 +1280,13 @@ def _make_charts(df, charts_cfg, charts_dir: Path, name: str):
                 break
     except Exception:
         pass
-    for ch in charts_cfg:
+    for idx, ch in enumerate(charts_cfg):
         ctype = ch.get("type")
         x, y = ch.get("x"), ch.get("y")
         try:
+            if len(df) == 0:
+                log(f"图表 {ch.get('out')} 跳过: 清洗表为空")
+                continue
             fig, ax = plt.subplots(figsize=(7, 4.5), dpi=150)
             if ctype == "bar" and x in df.columns and y in df.columns:
                 g = df.groupby(x)[y].apply(lambda s: pd.to_numeric(s, errors="coerce").mean())
@@ -593,52 +1307,132 @@ def _make_charts(df, charts_cfg, charts_dir: Path, name: str):
             ax.set_title(f"{ch.get('title', ctype)} (cleaned_{name}.csv, n={len(df)})")
             ax.set_ylabel(y if ctype not in ("hist",) else "count")
             fig.tight_layout()
-            fig.savefig(charts_dir / ch.get("out", f"chart_{len(list(charts_dir.glob('*.png')))+1}.png"))
+            out_name = ch.get("out", f"chart_{idx+1}.png")
+            fig.savefig(charts_dir / out_name, metadata={"Software": "scientific-data-cleaning"})
             plt.close(fig)
-            log(f"图表已写: {charts_dir / ch.get('out', 'chart.png')}")
+            infos.append({"file": f"charts/{out_name}", "type": ctype,
+                          "title": ch.get("title", ctype), "rows": int(len(df))})
+            log(f"图表已写: {charts_dir / out_name}")
         except Exception as exc:
             log(f"图表失败 {ch}: {exc}")
+    return infos
 
+
+# ============================================================ 写出工具
 
 def _write_csv(path: Path, header, rows):
+    norm_rows = []
+    for r in rows:
+        norm_rows.append({k: ("" if r.get(k) is None else r.get(k)) for k in header})
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=header, extrasaction="ignore")
         w.writeheader()
-        for r in rows:
-            w.writerow({k: ("" if r.get(k) is None else r.get(k)) for k in header})
+        for r in norm_rows:
+            w.writerow(r)
 
 
-def _write_result_json(out: Path, case_id, failures, rules, changes, dropped):
-    # 注意: 案例 case.json 中的 output_contract 字段必须由 Agent 补充进此文件。
+def _write_result_json(out: Path, case_id, failures, uncertainties, summary, input_info, change_log, metrics):
     result = {
         "case_id": case_id,
+        "skill_version": SKILL_VERSION,
         "status": "partial" if failures else "success",
-        "summary": {
-            "rows_dropped": len(dropped),
-            "cell_changes": len(changes),
-            "rules": len(rules),
-            "failures": len(failures),
-        },
+        "summary": summary,
         "artifacts": {
-            "cleaned_table": [p.name for p in out.glob("cleaned_*.csv")],
+            "cleaned_table": sorted(p.name for p in out.glob("cleaned_*.csv")),
             "rules": "rules.csv",
             "change_log": "change_log.csv",
             "dropped": "dropped.csv",
+            "outliers": "outliers.csv",
+            "conflicts": "conflicts.csv",
+            "quality_issues": "quality_issues.csv",
             "quality_report": "quality_report.md",
+            "report_metrics": "report_metrics.json",
             "reconciliation": "report_reconciliation.json",
+            "evidence_manifest": "evidence_manifest.json",
+            "run_manifest": "run_manifest.json",
             "run_log": "run_log.txt",
+            "charts": sorted(f"charts/{p.name}" for p in (out / "charts").glob("*.png")),
         },
-        "sources": [{"note": "原始输入快照由 Agent 保存于 /app/work/raw_snapshot/，sha256 见 run_log.txt"}],
-        "uncertainty": [],
-        "change_records": f"{len(changes)} 条，明细见 change_log.csv",
+        "sources": [{"name": i["name"], "sha256": i["sha256"], "bytes": i["bytes"]} for i in input_info],
+        "uncertainty": uncertainties,
+        "change_records": {"count": len(change_log), "detail_file": "change_log.csv"},
         "failures": failures,
     }
-    (out / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    (out / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True),
+                                     encoding="utf-8")
 
 
-def _write_run_log(out: Path, cfg, workorder, failures):
-    lines = ["# run_log", f"case_id={cfg.get('case_id')}", f"started={datetime.now().isoformat()}"]
-    lines.append("## workorder")
+def _deterministic_files(out: Path):
+    files = []
+    for p in sorted(out.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(out).as_posix()
+        if rel in ("run_manifest.json", "run_log.txt"):
+            continue
+        if rel.startswith("out.backup"):
+            continue
+        files.append(rel)
+    return files
+
+
+def _write_evidence_manifest(out: Path, case_id, input_info):
+    arts = []
+    for rel in _deterministic_files(out):
+        p = out / rel
+        if rel == "evidence_manifest.json":
+            continue
+        arts.append({"path": rel, "sha256": sha256(p), "bytes": p.stat().st_size})
+    manifest = {
+        "skill_version": SKILL_VERSION,
+        "case_id": case_id,
+        "inputs": [{"name": i["name"], "sha256": i["sha256"], "bytes": i["bytes"]} for i in input_info],
+        "artifacts": arts,
+    }
+    (out / "evidence_manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def _write_run_manifest(out: Path, cfg, workorder, failures, seed, t0, warnings):
+    import platform
+    versions = {"python": sys.version.split()[0], "platform": platform.platform()}
+    try:
+        import pandas as pd
+        versions["pandas"] = pd.__version__
+    except Exception:
+        pass
+    try:
+        import numpy as np
+        versions["numpy"] = np.__version__
+    except Exception:
+        pass
+    try:
+        import matplotlib
+        versions["matplotlib"] = matplotlib.__version__
+    except Exception:
+        pass
+    det = {}
+    for rel in _deterministic_files(out):
+        det[rel] = sha256(out / rel)
+    manifest = {
+        "skill_version": SKILL_VERSION,
+        "case_id": cfg.get("case_id"),
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "elapsed_seconds": round(time.time() - t0, 3),
+        "command": sys.argv,
+        "seed": seed,
+        "versions": versions,
+        "workorder": [{"step": w.get("step"), "action": w.get("action"), "basis": w.get("basis", "")}
+                      for w in workorder],
+        "config_warnings": warnings,
+        "failures": failures,
+        "deterministic_artifacts_sha256": det,
+    }
+    (out / "run_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2),
+                                           encoding="utf-8")
+    lines = ["# run_log", f"skill_version={SKILL_VERSION}",
+             f"case_id={cfg.get('case_id')}", f"started={datetime.now().isoformat()}",
+             "## workorder"]
     for w in workorder:
         lines.append(f"- step {w.get('step')}: {w.get('action')} (basis: {w.get('basis', '')})")
     lines.append("## session log")
@@ -649,18 +1443,42 @@ def _write_run_log(out: Path, cfg, workorder, failures):
     (out / "run_log.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _write_empty_outputs(out: Path, case_id, failures):
-    (out / "quality_report.md").write_text(
-        f"# 数据质量报告 — {case_id}\n\n无可用输入表。失败明细: {json.dumps(failures, ensure_ascii=False)}\n"
-        "本报告数字与（空的）清洗结果一致。\n", encoding="utf-8")
-    _write_result_json(out, case_id, failures, [], [], [])
-    (out / "run_log.txt").write_text("\n".join(LOG_LINES) + "\n", encoding="utf-8")
+def _write_empty_outputs(out: Path, case_id, failures, warnings):
+    metrics = {"skill_version": SKILL_VERSION, "case_id": case_id, "tables": {},
+               "summary": {"rows_in": 0, "rows_out": 0, "missing_cells": 0, "parse_errors": 0,
+                           "outliers_flagged": 0, "duplicates_dropped": 0, "conflicts": 0,
+                           "cell_changes": 0}}
+    report = (f"# 数据质量报告 — {case_id}\n\n无可用输入表。失败明细: "
+              f"{json.dumps(failures, ensure_ascii=False)}；警告: {json.dumps(warnings, ensure_ascii=False)}\n"
+              "本报告数字与（空的）清洗结果一致。\n\n<<<REPORT_METRICS_JSON>>>\n"
+              + json.dumps(metrics, ensure_ascii=False, sort_keys=True)
+              + "\n<<<END_REPORT_METRICS_JSON>>>\n")
+    (out / "quality_report.md").write_text(report, encoding="utf-8")
+    (out / "report_metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=2, sort_keys=True),
+                                             encoding="utf-8")
+    recon = {"skill_version": SKILL_VERSION, "all_match": True, "n_checks": 0,
+             "n_mismatch": 0, "mismatches": [], "checks": []}
+    (out / "report_reconciliation.json").write_text(json.dumps(recon, ensure_ascii=False, indent=2),
+                                                    encoding="utf-8")
+    for fn, header in [("rules.csv", ["table", "rule_id", "field", "action", "params", "basis", "affected_rows"]),
+                       ("change_log.csv", ["row_id", "table", "field", "raw_value", "new_value", "action", "rule_id", "basis"]),
+                       ("dropped.csv", ["row_id", "table", "group_key", "duplicate_of", "reason", "keep_rule", "basis"]),
+                       ("outliers.csv", ["table", "row_id", "field", "raw_value", "numeric_value", "methods", "criterion", "decision", "rationale", "basis"]),
+                       ("conflicts.csv", ["table", "group_key", "field", "values_json", "distinct_values_json", "kept_row", "kept_value", "decision", "needs_review", "basis"]),
+                       ("quality_issues.csv", ["table", "field", "issue_type", "count", "rate_pct", "action", "basis"])]:
+        _write_csv(out / fn, header, [])
+    _write_result_json(out, case_id, failures, [], metrics["summary"], [], [], metrics)
+    _write_evidence_manifest(out, case_id, [])
+    _write_run_manifest(out, {"case_id": case_id}, [], failures, 0, time.time(), warnings)
 
+
+# ============================================================ CLI
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="配置驱动的科研数据清洗流水线")
+    ap = argparse.ArgumentParser(description="配置驱动的科研数据清洗流水线 (Skill v2.0)")
     ap.add_argument("config", help="定义 CONFIG 的 .py 文件")
     ap.add_argument("--workdir", default=None, help="工作目录（默认 config 所在目录）")
+    ap.add_argument("--strict", action="store_true", help="对账不一致时返回退出码 4")
     args = ap.parse_args(argv)
 
     config_path = Path(args.config).resolve()
@@ -680,7 +1498,7 @@ def main(argv=None):
         return 3
 
     try:
-        return run(cfg, workdir)
+        return run(cfg, workdir, strict=args.strict)
     except Exception:
         log("未捕获异常:\n" + traceback.format_exc())
         return 1

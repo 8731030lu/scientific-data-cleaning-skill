@@ -1,0 +1,106 @@
+{
+  "case_id": "example-synthetic",
+  "skill_version": "2.0.0",
+  "summary": {
+    "cell_changes": 17,
+    "conflicts": 1,
+    "duplicates_dropped": 1,
+    "missing_cells": 4,
+    "outliers_flagged": 2,
+    "parse_errors": 0,
+    "rows_in": 8,
+    "rows_out": 7
+  },
+  "tables": {
+    "synthetic_dirty": {
+      "charts": [
+        {
+          "file": "charts/conc_by_sample.png",
+          "rows": 7,
+          "title": "浓度按样品（示例）",
+          "type": "bar"
+        }
+      ],
+      "cols_in": 4,
+      "cols_out": 18,
+      "dropped_rows": 1,
+      "duplicates": {
+        "conflicts": 1,
+        "dropped_rows": 1,
+        "groups": 1
+      },
+      "fields": {
+        "conc_mgL": {
+          "conversions": {
+            "factor": "1",
+            "from_unit": "mg/L",
+            "n": 5,
+            "roundtrip_ok": true,
+            "to_unit": "μg/mL"
+          },
+          "missing": {
+            "by_type": {
+              "低于检出限": 1,
+              "录入缺失": 2
+            },
+            "count": 3,
+            "lod_values": [],
+            "rate_pct": "42.86"
+          },
+          "outliers": {
+            "dropped": 0,
+            "flagged": 2,
+            "winsorized": 0
+          },
+          "parse_errors": 0,
+          "stats": {
+            "assumption": "基于清洗后非缺失有效记录；未填补；未对聚合表推断总体参数",
+            "max": "1200",
+            "mean": "340.625",
+            "median": "81.25",
+            "min": "0",
+            "n_missing": 3,
+            "n_valid": 4,
+            "std_sample": "576.932892544705",
+            "sum": "1362.5",
+            "unit": "mg/L"
+          }
+        },
+        "measured_date": {
+          "date": {
+            "ambiguous": 0,
+            "parsed": 8,
+            "unparsed": 0
+          },
+          "missing": {
+            "by_type": {},
+            "count": 0,
+            "lod_values": [],
+            "rate_pct": "0.00"
+          }
+        },
+        "note": {
+          "missing": {
+            "by_type": {
+              "录入缺失": 1
+            },
+            "count": 1,
+            "lod_values": [],
+            "rate_pct": "14.29"
+          }
+        },
+        "sample_id": {
+          "missing": {
+            "by_type": {},
+            "count": 0,
+            "lod_values": [],
+            "rate_pct": "0.00"
+          }
+        }
+      },
+      "outliers_total": 2,
+      "rows_in": 8,
+      "rows_out": 7
+    }
+  }
+}
