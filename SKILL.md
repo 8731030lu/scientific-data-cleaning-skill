@@ -136,6 +136,7 @@ description: >
 | `run_log.txt` | 会话日志：编码证据、警告、错误原文、workorder |
 
 - 要求可编辑文档（xlsx/docx/pptx）时，同时导出渲染后的 PDF/PNG 预览供检查。
+- 主观判断与待确认项：套用 `templates/uncertainty_register.csv` 逐条登记（decision_id、问题、选定答案、参考答案、来源定位（文件+节+引文）、可接受范围、不确定性、是否需人工确认），并汇总进 `result.json` 的 uncertainty 列表。
 - 部分完成也必须交付：status=partial 并写明限制、失败原文与已完成的产物。
 
 ## 5. 异常处理矩阵

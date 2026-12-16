@@ -12,7 +12,7 @@ Agentic Science Playground 题目「科研数据清洗与处理」（challenge-a
 - `scripts/suggest_config.py` — 按数据字典推断字段级规则的 CONFIG 草稿生成器（带行号依据）。
 - `scripts/verify_evidence.py` — 复验 `evidence_manifest.json` 证据链。
 - `benchmark/` — 合成故障集上「朴素基线 vs Skill」公平对照（`run_benchmark.py` → `report.md`，标注为合成对照，非官方评分）。
-- `tests/` — 25 项 unittest 与金标准回归（`tests/gold/`）。
+- `tests/` — 26 项 unittest 与金标准回归（`tests/gold/`）。
 - `reference/` — 缺失码、单位换算、异常值规则、日期规则、编码修复、统计与图表规则速查。
 - `templates/` — 质量报告、result.json、不确定性登记表、数据字典模板。
 - `examples/` — 最小调用示例：合成脏数据、合成字典、配置与调用说明（仅示意，非正式案例答案）。
@@ -36,5 +36,5 @@ python scripts/suggest_config.py examples/synthetic_dirty.csv --dictionary examp
 
 ## 本地验证（v2.0，未在平台提交新 attempt）
 
-- `python -m unittest discover -s tests`：25 项全部通过（覆盖缺失分型、LOD、数值解析、单位可逆、近似去重与冲突、异常三判据与三种决策、日期歧义、配置校验、空表/全缺失、坏文件、未知单位、SQLite 只读、分隔符探测、确定性重跑、对账防篡改、金标准）。
+- `python -m unittest discover -s tests`：26 项全部通过（覆盖缺失分型、LOD、数值解析、单位可逆、近似去重与冲突、异常三判据与三种决策、日期歧义、配置校验、空表/全缺失、坏文件、未知单位、SQLite 只读、分隔符探测、确定性重跑、对账防篡改、金标准）。
 - `benchmark/report.md`（合成数据对照，数字由脚本运行时计算）：Skill 输出 9/9 正确行、缺失 3/3 正确、重复移除 3/3、异常标记 2/2、单位换算 6/6、报告一致 True、重跑一致 True；朴素基线分别为 11 行、0/3、1/3、0/2、0/6、False。合成对照不代表平台官方评分。

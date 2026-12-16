@@ -16,7 +16,7 @@
 
 ### 新增
 - `scripts/suggest_config.py`：按数据字典文本推断字段级规则并附行号依据。
-- `tests/`：25 项 unittest（缺失/数值/去重/异常/日期/校验/空表/坏文件/未知单位/SQLite 只读/分隔符/确定性/对账防篡改/LOD 替代/工具/金标准回归）。
+- `tests/`：26 项 unittest（缺失/数值/去重/异常/日期/校验/空表/坏文件/未知单位/SQLite 只读/分隔符/确定性/对账防篡改/LOD 替代/工具/金标准回归）。
 - `benchmark/`：合成故障集上朴素基线 vs Skill 的公平对照（`run_benchmark.py`，输出 `report.md`）。
 - `reference/outlier_rules.md`、`reference/date_rules.md`；`templates/uncertainty_register.csv`、`templates/data_dictionary_template.md`。
 - `requirements.txt`、`LICENSE`、`CHANGELOG.md`、`templates/` 更新。

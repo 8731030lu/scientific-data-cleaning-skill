@@ -442,6 +442,24 @@ class TestReconciliation(Base):
         rec = rc.reconcile_outputs(out, metrics)
         self.assertFalse(rec["all_match"])
 
+    def test_strict_mode_exit_code_4(self):
+        d = self.tmp / "strict4"
+        d.mkdir(parents=True, exist_ok=True)
+        write_csv(d / "data.csv", ["id", "val"], [("A", "5")])
+        cfg = {"case_id": "strict4", "_base_dir": str(d),
+               "inputs": [{"path": "data.csv", "kind": "csv", "name": "data"}],
+               "fields": {"id": self.idf(), "val": self.numf()},
+               "missing_codes": ["", "-999"]}
+        orig = rc.reconcile_outputs
+        rc.reconcile_outputs = lambda out, m: {
+            "skill_version": rc.SKILL_VERSION, "all_match": False, "n_checks": 1,
+            "n_mismatch": 1, "mismatches": [{"metric": "tampered"}], "checks": []}
+        try:
+            code = rc.run(cfg, d / "work", strict=True)
+        finally:
+            rc.reconcile_outputs = orig
+        self.assertEqual(code, 4)
+
 
 class TestGoldRegression(Base):
     def test_example_matches_gold(self):
