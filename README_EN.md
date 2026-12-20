@@ -38,6 +38,7 @@ Dependencies: Python 3.9+, pandas (openpyxl for XLSX), matplotlib optional for c
 - `templates/` — quality report, result.json, uncertainty register, data dictionary template.
 - `examples/` — synthetic dirty data, dictionary, config, invocation guide, sample output.
 - `tests/`, `benchmark/` — regression tests, golden hashes, synthetic comparison benchmark.
+- `ci/github-actions-tests.yml` — GitHub Actions workflow template (copy to `.github/workflows/` to enable; kept outside `.github` because the available push token lacks the `workflow` scope).
 
 ## Notes
 

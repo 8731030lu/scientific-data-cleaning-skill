@@ -13,7 +13,7 @@ v2 平台实测 74/100（attempt 166200，outcome=partial，评语同为 "Solid 
 - **output_contract 自动核对**：读取 `case.json` 的 `output_contract`，已存在字段记 `present`，按字段名+描述语义映射的记 `auto_filled`，无法确定的填 `null` 并记 `unresolved`（不臆造）；写 `output_contract_check.json`，并在 `result.json` 记录 `output_contract` 摘要。
 - **纯标准库回退**：`scripts/minimal_run.py` 支持 CSV/TSV/SQLite 的核心清洗（缺类、数值、换算、日期、去重、异常 flag/授权决策、统计、报告、对账、跨表、契约、证据清单），无图表与 XLSX。
 - **测试与基准扩展**：新增 `tests/test_v3.py`（9 项：乱码、单位别名、逐表覆盖、端到端修复、--auto、跨表、契约、无 case.json、标准库回退、确定性）；总测试 35 项；`benchmark/run_benchmark.py` 增加乱码/空白修复对照行并使用别名写法配置。
-- **文档与生态**：SKILL.md v3.0.0 精简为 98 行/14KB（核心十条+速查内联自足）；新增 `README_EN.md`、`.github/workflows/tests.yml`、`examples/sample_output/` 合成示例输出；更新 `reference/encoding_repair.md`、`reference/unit_conversions.md`、`templates/result.json`。
+- **文档与生态**：SKILL.md v3.0.0 精简为 98 行/14KB（核心十条+速查内联自足）；新增 `README_EN.md`、`ci/github-actions-tests.yml`（GitHub Actions 工作流模板：当前 token 无 workflow scope，启用时复制到 `.github/workflows/` 即可）、`examples/sample_output/` 合成示例输出；更新 `reference/encoding_repair.md`、`reference/unit_conversions.md`、`templates/result.json`。
 
 ### 修复（v2 遗留审查发现）
 - v2 只有文件级编码探测，无单元格级乱码修复 → 已实现并测试。

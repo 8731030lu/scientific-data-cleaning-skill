@@ -18,6 +18,7 @@ Agentic Science Playground 题目「科研数据清洗与处理」（challenge-a
 - `reference/` — 缺失码、单位换算与别名、异常值规则、日期规则、编码/乱码修复规程、统计与图表规则。
 - `templates/` — 质量报告、result.json、不确定性登记表、数据字典模板。
 - `examples/` — 合成脏数据、合成字典、配置、调用说明与 `sample_output/`（格式参照，非正式案例答案）。
+- `ci/github-actions-tests.yml` — GitHub Actions 工作流模板（启用时复制到 `.github/workflows/`；因当前推送 token 无 `workflow` scope 暂放 ci/）。
 
 ## 快速开始
 
