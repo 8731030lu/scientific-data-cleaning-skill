@@ -1,4 +1,4 @@
-# scientific-data-cleaning — Research Data Cleaning Skill (v3.0)
+# scientific-data-cleaning — Research Data Cleaning Skill (v3.0.1)
 
 Submission for the Agentic Science Playground challenge `challenge-a0e888fa` (research data cleaning).
 Public repository: https://github.com/8731030lu/scientific-data-cleaning-skill
@@ -16,7 +16,7 @@ Core capabilities:
 - **Cross-table primary-key alignment**: `cross_table_report.json`, `cross_table_conflicts.csv`, `merged_master.csv`; per-table field overrides (`table_fields`) and canonical-unit harmonization.
 - **One-command `--auto` mode**: scans `case.json` / dictionary / workorder / tables (CSV, TSV, XLSX, SQLite), infers config, runs, fills `output_contract` fields (`present` / `auto_filled` / `unresolved`, never fabricating), writes `output_contract_check.json`.
 - **Stdlib-only fallback** (`scripts/minimal_run.py`) for CSV/TSV/SQLite when pandas is unavailable.
-- **Report–table reconciliation** by recomputation (`report_reconciliation.json`, `--strict` exit code 4 on mismatch), deterministic reruns, SHA-256 evidence manifest, 35 unittest tests and a synthetic baseline-vs-Skill benchmark.
+- **Report–table reconciliation** by recomputation (`report_reconciliation.json`, `--strict` exit code 4 on mismatch), deterministic reruns, SHA-256 evidence manifest, 38 unittest tests and a synthetic baseline-vs-Skill benchmark.
 
 ## Quick start
 

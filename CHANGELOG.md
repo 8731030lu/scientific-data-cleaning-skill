@@ -1,5 +1,15 @@
 # 变更日志（CHANGELOG）
 
+## v3.0.1 — 2026-12-20（提交前彩排修复）
+
+针对提交前隔离彩排与贴近题面的合成案例修复的问题：
+- **数值字段推断升级**：高缺失率数值列（如 50% 为 `<LOD`）可能低于 0.6 数值占比阈值；若字典命中行含单位/QC 范围/换算目标线索，`suggest_fields()` 自动升级为 `number`（避免把 `<LOD` 标成“录入缺失”）。
+- **缺失语义限制**：LOD/ND 语义自动映射与 `<0.05` 上限识别仅对 `number` 字段生效；文本字段中的“低于检出限”不再被误判为缺失；`missing_types` 显式键仍对任意字段生效。
+- **契约/ID 容错**：`case_id` 兼容 `case_id/caseId/id/name`；契约兼容 `output_contract`、含 `contract` 的键、`required_outputs/requiredOutputs/outputs/output_fields`；`case.json` 内嵌 dictionary/workorder 文本可被自动解析；字典文本支持 `.json/.yaml/.yml`。
+- **可移植性**：`output_contract_check.json` 与 `result.json.output_contract.source` 记录配置/相对来源（如 `case.json`），不再写入本机绝对路径。
+- **SKILL.md**：新增 `result.json` 最小骨架（无模板文件时逐字段参照）；版本 v3.0.1。
+- **测试**：新增 3 项彩排测试（三表 mg/L + μg/mL + ng/mL 混合单位与冲突；GBK/UTF-16 文件级编码；内嵌字典 + `required_outputs`/`id` 回退），总测试 38 项；金标准、示例输出与 benchmark 报告同步重生成。
+
 ## v3.0.0 — 2026-12-20（面向隐藏案例的故障覆盖与可执行性补强）
 
 v2 平台实测 74/100（attempt 166200，outcome=partial，评语同为 "Solid — refine for a more complete and rigorous solution."），较 v1 +3.33。v3 针对"注入的存储/编码故障、多表同一样品、一键可执行、契约字段命中"补强。

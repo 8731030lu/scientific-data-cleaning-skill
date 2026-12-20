@@ -46,7 +46,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation, getcontext
 from pathlib import Path
 
-SKILL_VERSION = "3.0.0"
+SKILL_VERSION = "3.0.1"
 getcontext().prec = 28
 
 LOG_LINES = []
@@ -669,23 +669,23 @@ def run(cfg: dict, workdir: Path, strict: bool = False, out_dir=None) -> int:
             lod_policy = fc.get("lod_policy") or {}
             for i, v in enumerate(df[field]):
                 sv = v if isinstance(v, str) else str(v)
+                is_num = fc.get("kind") == "number"
+                up = sv.strip().upper()
                 mtype = None
                 lod_lim = None
-                if (sv in codes or sv.strip() == ""
-                        or sv.strip().upper() in LOD_TOKENS
-                        or sv.strip().upper() in NOT_DETECTED_TOKENS):
+                explicit_codes = codes | set(missing_types.keys())
+                if (sv in explicit_codes or sv.strip() in explicit_codes or sv.strip() == ""
+                        or (is_num and (up in LOD_TOKENS or up in NOT_DETECTED_TOKENS))):
                     mtype = missing_types.get(sv, missing_types.get(sv.strip(), default_type))
-                    lod_lim = lod_limit_from_value(sv)
-                    if lod_lim is None and mtype == "低于检出限":
+                    if is_num:
                         lod_lim = lod_limit_from_value(sv)
-                    # 未显式配置映射时的语义默认（与 reference/missing_value_codes.md 一致）
-                    if sv not in missing_types and sv.strip() not in missing_types:
-                        up = sv.strip().upper()
+                    # 未显式配置映射时的语义默认（仅数值字段；与 reference/missing_value_codes.md 一致）
+                    if is_num and sv not in missing_types and sv.strip() not in missing_types:
                         if up in LOD_TOKENS:
                             mtype = "低于检出限"
                         elif up in NOT_DETECTED_TOKENS:
                             mtype = "未检测"
-                elif LOD_RE.match(sv.strip()):
+                elif is_num and LOD_RE.match(sv.strip()):
                     mtype = "低于检出限"
                     lod_lim = lod_limit_from_value(sv)
                 if mtype is None:
@@ -1840,6 +1840,32 @@ def _guess_contract_value(key, hint, out, result, skill_version):
     return None
 
 
+def _pick_case_id(cj: dict, default):
+    """从 case.json 中稳健提取 case_id（兼容 case_id/caseId/id/name）。"""
+    if isinstance(cj, dict):
+        for k in ("case_id", "caseId", "caseID", "id", "name"):
+            v = cj.get(k)
+            if isinstance(v, (str, int)) and str(v).strip():
+                return str(v).strip()
+    return default
+
+
+def _pick_contract(cj: dict):
+    """从 case.json 中稳健提取输出契约（output_contract / 含 contract 的键 / required_outputs / outputs）。"""
+    if not isinstance(cj, dict):
+        return None
+    if cj.get("output_contract") is not None:
+        return cj.get("output_contract")
+    for k, v in cj.items():
+        if "contract" in str(k).lower() and isinstance(v, (dict, list)):
+            return v
+    for k in ("required_outputs", "requiredOutputs", "required_output_fields", "outputs", "output_fields"):
+        v = cj.get(k)
+        if isinstance(v, (dict, list)):
+            return v
+    return None
+
+
 def _apply_output_contract(out: Path, case_json_path, case_dir=None):
     """读取 case.json 的 output_contract，逐字段核对并在缺失时按语义映射自动填充 result.json。"""
     if not case_json_path:
@@ -1852,7 +1878,7 @@ def _apply_output_contract(out: Path, case_json_path, case_dir=None):
         return None
     result = json.loads(result_path.read_text(encoding="utf-8"))
     if not p.exists():
-        check = {"source": str(p), "found": False, "required": [], "present": [],
+        check = {"source": str(case_json_path), "found": False, "required": [], "present": [],
                  "auto_filled": [], "unresolved": [], "note": "case.json 不存在，未核对 output_contract"}
         (out / "output_contract_check.json").write_text(
             json.dumps(check, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
@@ -1860,19 +1886,14 @@ def _apply_output_contract(out: Path, case_json_path, case_dir=None):
     try:
         cj = json.loads(p.read_text(encoding="utf-8"))
     except Exception as exc:
-        check = {"source": str(p), "found": True, "required": [], "present": [], "auto_filled": [],
+        check = {"source": str(case_json_path), "found": True, "required": [], "present": [], "auto_filled": [],
                  "unresolved": [], "note": f"case.json 解析失败: {exc}"}
         (out / "output_contract_check.json").write_text(
             json.dumps(check, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
         return check
-    if result.get("case_id") in (None, "", "unknown") and cj.get("case_id"):
-        result["case_id"] = cj["case_id"]
-    contract = cj.get("output_contract")
-    if contract is None:
-        for k, v in cj.items():
-            if "contract" in str(k).lower() and isinstance(v, (dict, list)):
-                contract = v
-                break
+    if result.get("case_id") in (None, "", "unknown") and isinstance(cj, dict):
+        result["case_id"] = _pick_case_id(cj, result.get("case_id"))
+    contract = _pick_contract(cj)
     keys = _contract_keys(contract) if contract is not None else []
     template = {}
     if case_dir is not None:
@@ -1898,7 +1919,7 @@ def _apply_output_contract(out: Path, case_json_path, case_dir=None):
         else:
             result[k] = None
             unresolved.append(k)
-    check = {"source": str(p), "found": True, "required": keys, "present": present,
+    check = {"source": str(case_json_path), "found": True, "required": keys, "present": present,
              "auto_filled": auto_filled, "unresolved": unresolved}
     if contract is None:
         check["note"] = "case.json 中未发现 output_contract 字段"
@@ -2082,7 +2103,7 @@ def _write_empty_outputs(out: Path, case_id, failures, warnings):
 # ============================================================ CLI
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="配置驱动的科研数据清洗流水线 (Skill v3.0)")
+    ap = argparse.ArgumentParser(description="配置驱动的科研数据清洗流水线 (Skill v3.0.1)")
     ap.add_argument("config", nargs="?", help="定义 CONFIG 的 .py 文件")
     ap.add_argument("--auto", metavar="CASE_DIR", default=None,
                     help="一键模式：扫描 case 目录（case.json/字典/工单/数据表），自动推断配置并运行")

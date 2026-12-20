@@ -1,9 +1,9 @@
 ---
 name: weekly-skill
-description: 科研数据清洗与质量报告 Skill（v3.0.0）。用于处理已发表聚合表的转录数据、数据字典、逐指标单位/QC 规则与清洗工单：修复文件级编码与单元格级乱码、缺失分型（不填补）、数值解析与单位别名/换算、日期 ISO 化、近似主键去重与冲突、异常值三判据与决策、跨表主键对齐、质量报告重算对账与可复现证据链。当任务涉及数据清洗、数据质量报告、缺失/异常/重复/单位/日期/编码故障处置、跨表一致性核对或 output_contract 交付时使用。
+description: 科研数据清洗与质量报告 Skill（v3.0.1）。用于处理已发表聚合表的转录数据、数据字典、逐指标单位/QC 规则与清洗工单：修复文件级编码与单元格级乱码、缺失分型（不填补）、数值解析与单位别名/换算、日期 ISO 化、近似主键去重与冲突、异常值三判据与决策、跨表主键对齐、质量报告重算对账与可复现证据链。当任务涉及数据清洗、数据质量报告、缺失/异常/重复/单位/日期/编码故障处置、跨表一致性核对或 output_contract 交付时使用。
 ---
 
-# 科研数据清洗协议 v3.0（Scientific Data Cleaning, verifiable closed-loop）
+# 科研数据清洗协议 v3.0.1（Scientific Data Cleaning, verifiable closed-loop）
 
 本 Skill 安装在 `/skills/weekly-skill`。目标：在评测案例上交付**可复核、可复跑、可追溯**的清洗结果：清洗表 + 质量报告 + 逐字段规则/改动/异常/冲突明细 + 对账证据 + `result.json`（含 `output_contract` 全部字段）。
 
@@ -55,7 +55,7 @@ python /skills/weekly-skill/scripts/run_cleaning.py --auto /input \
 
 ```bash
 python /skills/weekly-skill/scripts/verify_evidence.py /app/output       # 复验 evidence_manifest.json 的 sha256/bytes
-python -m unittest discover -s /skills/weekly-skill/tests               # 35 项单测 + 金标准（当前版本）
+python -m unittest discover -s /skills/weekly-skill/tests               # 38 项单测 + 金标准（当前版本）
 ```
 
 ## 3. 字段级兜底规则速查
@@ -90,6 +90,19 @@ python -m unittest discover -s /skills/weekly-skill/tests               # 35 项
 | `result.json` | `case_id`、`skill_version`、`status`、`summary`、`artifacts`、`sources`、`uncertainty`、`change_records`、`failures`、`output_contract`（present/auto_filled/unresolved）与 `output_contract` 字段 |
 | `output_contract_check.json` | 契约字段核对结果（仅 `case_json` 存在时）；`run_manifest.json`/`run_log.txt` 为易变元数据（排除在确定性哈希外） |
 
+**`result.json` 最小骨架（无模板文件时按此逐字段填写；`output_contract` 声明的字段放顶层，一字不差）：**
+
+```json
+{"case_id": "<case.json 的 case_id/id>", "skill_version": "3.0.1", "status": "success|partial",
+ "summary": {"rows_in": 0, "rows_out": 0, "missing_cells": 0, "parse_errors": 0, "outliers_flagged": 0,
+             "duplicates_dropped": 0, "conflicts": 0, "text_repairs": 0, "cross_table_conflicts": 0, "cell_changes": 0},
+ "artifacts": {"cleaned_table": ["cleaned_<表名>.csv"], "quality_report": "quality_report.md",
+               "report_metrics": "report_metrics.json", "reconciliation": "report_reconciliation.json",
+               "evidence_manifest": "evidence_manifest.json"},
+ "sources": [{"name": "<输入名>", "sha256": "<sha256>", "bytes": 0}], "uncertainty": [], "failures": [],
+ "output_contract": {"required": [], "present": [], "auto_filled": [], "unresolved": []}}
+```
+
 ## 5. 异常处理矩阵
 
 | 情形 | 处理 |
@@ -118,7 +131,7 @@ python -m unittest discover -s /skills/weekly-skill/tests               # 35 项
 - `reference/`：`missing_value_codes.md`、`unit_conversions.md`、`unit_aliases.csv`、`outlier_rules.md`、`date_rules.md`、`encoding_repair.md`、`chart_stat_rules.md`。
 - `templates/`：`quality_report.md`、`result.json`、`uncertainty_register.csv`、`data_dictionary_template.md`。
 - `examples/`：`synthetic_dirty.csv`、`synthetic_dictionary.md`、`config_example.py`、`example_invocation.md`、`sample_output/`（合成示例输出，供格式参照；非官方数据）。
-- `tests/`：35 项 unittest（`test_pipeline.py` 26 + `test_v3.py` 9）+ `gold/` 金标准哈希；`benchmark/` 合成对照（基线 vs Skill）。
+- `tests/`：38 项 unittest（`test_pipeline.py` 26 + `test_v3.py` 12）+ `gold/` 金标准哈希；`benchmark/` 合成对照（基线 vs Skill）。
 - 公开仓库：https://github.com/8731030lu/scientific-data-cleaning-skill
 
 > 若评估环境只注入本 SKILL.md 文本、没有脚本目录：直接按第 1 节十条与第 3 节速查人工执行，同样在 `/app/output` 产出清洗表、`report.json` 等契约文件、改动记录与质量报告；保持"不填补、不推断总体、有改动必记录、报告数字与表一致"。

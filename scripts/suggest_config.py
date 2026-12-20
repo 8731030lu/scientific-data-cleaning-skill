@@ -32,7 +32,7 @@ RANGE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:-|–|—|~|～|到|至)\s*(\d+(?:\
 CONVERT_RE = re.compile(r"(?:换算为|换算成|转换为|转成|convert(?:ed)?\s+to)\s*[:：]?\s*([A-Za-zμµ%/°℃]+(?:\s*/\s*[A-Za-z]+)?)")
 MISSING_TOKENS = ["-9999", "-999", "<LOD", "<LOQ", "<DL", "N/A", "NA", "NULL", "null", "None", "ND", "未检出", "低于检出限", "BDL"]
 DATA_SUFFIXES = {".csv", ".tsv", ".xlsx", ".xls", ".db", ".sqlite", ".sqlite3"}
-TEXT_SUFFIXES = {".md", ".txt"}
+TEXT_SUFFIXES = {".md", ".txt", ".json", ".yaml", ".yml"}
 IGNORE_DIRS = {"_auto_work", "__pycache__", ".git", "out", "output", "charts"}
 
 
@@ -92,6 +92,13 @@ def suggest_fields(header, data, dict_sources, single_source_label=False, table_
                         any(h in ctx for h in hint_variants) or any(h in fname.lower() for h in hint_variants))) else 1
                     hit_lines.append((prio, i + 1, ln.strip(), label, fname))
         hit_lines.sort(key=lambda x: (x[0], x[1]))
+        # 字典线索升级：高缺失率列可能数值占比不足阈值，但字典明确给出单位/QC范围/换算目标 → 判为 number
+        if kind == "text" and hit_lines:
+            for _, _, ln, _, _ in hit_lines:
+                if (UNIT_RE.search(ln.replace(col, " ")) or RANGE_RE.search(ln)
+                        or CONVERT_RE.search(ln)):
+                    kind = "number"
+                    break
         basis_lines = [f"{lab}: {ln[:120]}" for _, _, ln, lab, _ in hit_lines[:12]]
         fc = {"kind": kind}
         if kind == "id":
@@ -201,6 +208,8 @@ def discover_case_files(case_dir: Path):
         if suf in DATA_SUFFIXES:
             data_files.append(p)
         elif suf in TEXT_SUFFIXES:
+            if name == "case.json":
+                continue
             text_files.append(p)
     case_json = case_dir / "case.json"
     return (case_json if case_json.exists() else None), data_files, text_files
@@ -256,6 +265,40 @@ def _preview_xlsx(path: Path):
                           "sheet": 0, "name": path.stem}
 
 
+def _pick_case_id(cj, default):
+    if isinstance(cj, dict):
+        for k in ("case_id", "caseId", "caseID", "id", "name"):
+            v = cj.get(k)
+            if isinstance(v, (str, int)) and str(v).strip():
+                return str(v).strip()
+    return default
+
+
+def _case_json_dict_lines(cj):
+    """若 case.json 内嵌 dictionary/workorder 等文本，抽取为字典行（带键名上下文）。"""
+    out = []
+
+    def walk(obj, keypath=""):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                kl = str(k).lower()
+                if kl in ("output_contract", "outputs", "required_outputs"):
+                    continue
+                walk(v, f"{keypath}.{k}" if keypath else str(k))
+        elif isinstance(obj, list):
+            for i, v in enumerate(obj):
+                walk(v, f"{keypath}[{i}]")
+        elif isinstance(obj, str):
+            kp = keypath.lower()
+            if any(w in kp for w in ("dict", "workorder", "instruction", "rule", "schema", "desc", "note", "字典", "工单")):
+                for ln in obj.splitlines():
+                    if ln.strip():
+                        out.append(f"[{keypath}] {ln.strip()}")
+
+    walk(cj)
+    return out
+
+
 def suggest_from_case_dir(case_dir: Path):
     """扫描 case 目录并返回可直接运行的 CONFIG 字典（含 table_fields / cross_table / case_json）。"""
     try:
@@ -269,7 +312,7 @@ def suggest_from_case_dir(case_dir: Path):
     if case_json_path:
         try:
             case_json = json.loads(case_json_path.read_text(encoding="utf-8"))
-            case_id = case_json.get("case_id") or case_id
+            case_id = _pick_case_id(case_json, case_id)
         except Exception:
             pass
 
@@ -280,6 +323,10 @@ def suggest_from_case_dir(case_dir: Path):
         except Exception:
             continue
         dict_sources.append((_rel_posix(p, case_dir), lines))
+    if isinstance(case_json, dict):
+        embedded = _case_json_dict_lines(case_json)
+        if embedded:
+            dict_sources.append(("case.json", embedded))
 
     previews = []
     for p in data_files:

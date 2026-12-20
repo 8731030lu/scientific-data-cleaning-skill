@@ -153,18 +153,21 @@ def process_table(tname, spec, cfg, base_dir: Path, out: Path):
         if col not in cols:
             cols.append(col)
         by_type, cnt = {}, 0
+        is_num = fc.get("kind") == "number"
+        explicit_codes = codes | set(mtypes.keys())
         for ri, row in enumerate(rows):
             sv = str(row.get(field, "")).strip()
             mt = ""
-            if sv in codes:
+            up = sv.upper()
+            if sv in explicit_codes or (is_num and (up in rc.LOD_TOKENS or up in rc.NOT_DETECTED_TOKENS
+                                                    or (sv.startswith("<") and len(sv) > 1))):
                 mt = mtypes.get(sv)
                 if not mt:
-                    up = sv.upper()
                     if sv == "":
                         mt = default_type if not mtypes else mtypes.get("", default_type)
-                    elif up in rc.LOD_TOKENS or (sv.startswith("<") and len(sv) > 1):
+                    elif is_num and (up in rc.LOD_TOKENS or (sv.startswith("<") and len(sv) > 1)):
                         mt = "低于检出限"
-                    elif up in rc.NOT_DETECTED_TOKENS:
+                    elif is_num and up in rc.NOT_DETECTED_TOKENS:
                         mt = "未检测"
                     else:
                         mt = default_type
@@ -554,6 +557,79 @@ def minimal_cross_table(out: Path, cfg: dict, fields: dict, table_names: list):
     return report
 
 
+def _reconcile_minimal(out: Path, metrics: dict) -> dict:
+    """纯标准库重算对账：重读清洗表/明细 CSV 与报告内嵌指标逐项比对。"""
+    checks, mismatches = [], []
+
+    def add(metric, reported, recomputed):
+        ok = rc._norm_val(reported) == rc._norm_val(recomputed)
+        checks.append({"metric": metric, "reported": reported, "recomputed": recomputed, "match": ok})
+        if not ok:
+            mismatches.append({"metric": metric, "reported": reported, "recomputed": recomputed})
+
+    def read_rows(path: Path):
+        if not path.exists():
+            return []
+        with open(path, newline="", encoding="utf-8") as f:
+            return list(csv.DictReader(f))
+
+    report_text = (out / "quality_report.md").read_text(encoding="utf-8")
+    embedded = rc._extract_embedded_metrics(report_text)
+    disk = json.loads((out / "report_metrics.json").read_text(encoding="utf-8"))
+    add("embedded_equals_metrics_file", embedded == disk, True)
+    dropped = read_rows(out / "dropped.csv")
+    outliers = read_rows(out / "outliers.csv")
+    conflicts = read_rows(out / "conflicts.csv")
+    for tname, tm in disk["tables"].items():
+        rows = read_rows(out / f"cleaned_{tname}.csv")
+        if not rows and tm["rows_out"] != 0:
+            add(f"tables.{tname}.exists", True, False)
+            continue
+        add(f"tables.{tname}.rows_out", tm["rows_out"], len(rows))
+        d_dup = sum(1 for d in dropped if d["table"] == tname and d["reason"] == "duplicate")
+        d_out = sum(1 for d in dropped if d["table"] == tname and d["reason"].startswith("outlier"))
+        add(f"tables.{tname}.dropped_duplicates", tm["duplicates"]["dropped_rows"], d_dup)
+        add(f"tables.{tname}.dropped_rows_total", tm["dropped_rows"], d_dup + d_out)
+        add(f"tables.{tname}.conflicts", tm["duplicates"]["conflicts"],
+            sum(1 for c in conflicts if c["table"] == tname))
+        add(f"tables.{tname}.outliers_total", tm["outliers_total"],
+            sum(1 for o in outliers if o["table"] == tname))
+        cols = set(rows[0].keys()) if rows else set()
+        for field, fm in tm["fields"].items():
+            mcol = f"{field}__missing_type"
+            if mcol in cols:
+                add(f"tables.{tname}.{field}.missing_count", fm.get("missing", {}).get("count", 0),
+                    sum(1 for r in rows if r[mcol] != ""))
+            pcol = f"{field}__parse_flag"
+            if pcol in cols:
+                add(f"tables.{tname}.{field}.parse_errors", fm.get("parse_errors", 0),
+                    sum(1 for r in rows if r[pcol] != ""))
+            st = fm.get("stats")
+            ccol = f"{field}__clean"
+            if st and ccol in cols:
+                vals = []
+                for r in rows:
+                    if r[ccol] == "":
+                        continue
+                    try:
+                        vals.append(Decimal(r[ccol]))
+                    except InvalidOperation:
+                        continue
+                add(f"tables.{tname}.{field}.stats.n_valid", st["n_valid"], len(vals))
+                if vals:
+                    total = sum(vals, Decimal(0))
+                    add(f"tables.{tname}.{field}.stats.sum", st["sum"], rc.fmt_dec(total))
+                    add(f"tables.{tname}.{field}.stats.min", st["min"], rc.fmt_dec(min(vals)))
+                    add(f"tables.{tname}.{field}.stats.max", st["max"], rc.fmt_dec(max(vals)))
+                    add(f"tables.{tname}.{field}.stats.mean", st["mean"],
+                        rc.fmt_dec(rc.round_stat(total / Decimal(len(vals)))))
+                    add(f"tables.{tname}.{field}.stats.median", st["median"],
+                        rc.fmt_dec(rc.round_stat(rc.median_dec(vals))))
+    return {"skill_version": rc.SKILL_VERSION, "all_match": len(mismatches) == 0,
+            "n_checks": len(checks), "n_mismatch": len(mismatches),
+            "mismatches": mismatches, "checks": checks}
+
+
 def run_minimal(cfg: dict, workdir: Path, strict: bool = False, out_dir=None) -> int:
     errors, warnings = rc.validate_config(cfg)
     if errors:
@@ -636,7 +712,7 @@ def run_minimal(cfg: dict, workdir: Path, strict: bool = False, out_dir=None) ->
     (out / "quality_report.md").write_text(report_text, encoding="utf-8")
     (out / "report_metrics.json").write_text(json.dumps(all_metrics, ensure_ascii=False, indent=2, sort_keys=True),
                                              encoding="utf-8")
-    recon = rc.reconcile_outputs(out, all_metrics)
+    recon = _reconcile_minimal(out, all_metrics)
     (out / "report_reconciliation.json").write_text(json.dumps(recon, ensure_ascii=False, indent=2, sort_keys=True),
                                                     encoding="utf-8")
     rc._write_result_json(out, case_id, failures, uncertainties, summary, input_info, change_log, all_metrics)

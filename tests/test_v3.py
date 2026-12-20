@@ -3,6 +3,7 @@
 import csv
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -266,6 +267,154 @@ class TestAutoAndCrossTable(Base):
         self.assertEqual(oc["unresolved"], ["reviewer_note"])
         ct = read_json(out / "cross_table_report.json")
         self.assertEqual(ct["comparisons"]["conc"], {"match": 2, "mismatch": 1, "partial_missing": 0})
+        # 真无 pandas 环境：python -S 启动子进程（不加载 site-packages）走纯标准库路径
+        out_s = self.tmp / "mout_S"
+        cp = subprocess.run([sys.executable, "-S", str(ROOT / "scripts" / "minimal_run.py"),
+                             "--auto", str(case), "--workdir", str(self.tmp / "mwk_S"),
+                             "--out", str(out_s), "--strict"],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        self.assertEqual(cp.returncode, 0, cp.stdout[-1500:] + cp.stderr[-1500:])
+        self.assertTrue(read_json(out_s / "report_reconciliation.json")["all_match"])
+        self.assertEqual(read_json(out_s / "report_metrics.json")["summary"]["rows_out"], 11)
+        self.assertTrue(verify_evidence.verify(out_s)["all_ok"])
+
+
+class TestRehearsalCases(Base):
+    """贴近题面的合成彩排：三表不同单位、GBK/UTF-16 文件、内嵌字典 + required_outputs/id 回退。"""
+
+    def test_three_tables_mixed_units_and_conflict(self):
+        case = self.tmp / "tri"
+        case.mkdir()
+        write_text(case / "case.json", json.dumps({
+            "case_id": "tri-demo",
+            "output_contract": {"case_id": "编号", "cleaned_table": "清洗表",
+                                "cross_table_report": "跨表报告", "reconciliation": "对账"},
+        }, ensure_ascii=False))
+        write_text(case / "dictionary.md", """# 数据字典
+缺失码: -999, <LOD
+
+## t1 数据字典
+sample_id: 样品编号
+conc: 质量浓度；单位 mg/L；QC 范围 0-100 mg/L
+measured_date: 测量日期
+note: 备注文本
+
+## t2 数据字典
+sample_id: 样品编号
+conc: 质量浓度；单位 μg/mL；QC 范围 0-100 μg/mL
+measured_date: 测量日期
+note: 备注文本
+
+## t3 数据字典
+sample_id: 样品编号
+conc: 质量浓度；单位 ng/mL；QC 范围 0-100000 ng/mL
+measured_date: 测量日期
+note: 备注文本
+""")
+        rows = {
+            "t1": [("S1", "2.0", "2024-01-01", "ok"), ("S2", "3.0", "2024-01-02", "ok"),
+                   ("S3", "<LOD", "2024-01-03", "ok"), ("S4", "5.0", "2024-01-04", "ok")],
+            "t2": [("S1", "2.0", "2024-01-01", "ok"), ("S2", "3.0", "2024-01-02", "ok"),
+                   ("S3", "4.0", "2024-01-03", "ok"), ("S4", "5.5", "2024-01-04", "ok")],
+            "t3": [("S1", "2000", "2024-01-01", "ok"), ("S2", "3000", "2024-01-02", "ok"),
+                   ("S3", "4000", "2024-01-03", "ok"), ("S4", "5000", "2024-01-04", "ok")],
+        }
+        for tn, rs in rows.items():
+            lines = ["sample_id,conc,measured_date,note"] + [",".join(r) for r in rs]
+            write_text(case / f"{tn}.csv", "\n".join(lines) + "\n")
+        wk, out = self.tmp / "tri_wk", self.tmp / "tri_out"
+        code = rc.main(["--auto", str(case), "--workdir", str(wk), "--out", str(out), "--strict"])
+        self.assertEqual(code, 0)
+        ct = read_json(out / "cross_table_report.json")
+        self.assertEqual(ct["keys_total_unique"], 4)
+        self.assertEqual(ct["keys_in_multiple_tables"], 4)
+        self.assertEqual(ct["canonical_units"], {"conc": "mg/L"})
+        self.assertEqual(ct["comparisons"]["conc"], {"match": 2, "mismatch": 1, "partial_missing": 1})
+        self.assertEqual(ct["conflicts_total"], 1)
+        confs = list(csv.DictReader((out / "cross_table_conflicts.csv").read_text(encoding="utf-8").splitlines()))
+        self.assertEqual([(c["key"], c["field"]) for c in confs], [("s4", "conc")])
+        merged = list(csv.DictReader((out / "merged_master.csv").read_text(encoding="utf-8").splitlines()))
+        self.assertEqual(len(merged), 4)
+        with open(out / "cleaned_t2.csv", newline="", encoding="utf-8") as f:
+            t2 = {r["sample_id"]: r for r in csv.DictReader(f)}
+        with open(out / "cleaned_t3.csv", newline="", encoding="utf-8") as f:
+            t3 = {r["sample_id"]: r for r in csv.DictReader(f)}
+        self.assertEqual(t2["S1"]["conc__mg/L"], "2")      # 2 μg/mL = 2 mg/L
+        self.assertEqual(t3["S1"]["conc__mg/L"], "2")      # 2000 ng/mL = 2 mg/L
+        self.assertEqual(t3["S4"]["conc__mg/L"], "5")      # 5000 ng/mL = 5 mg/L
+        m = read_json(out / "report_metrics.json")
+        self.assertEqual(m["tables"]["t2"]["fields"]["conc"]["conversions"]["factor"], "1")
+        self.assertEqual(m["tables"]["t3"]["fields"]["conc"]["conversions"]["factor"], "0.001")
+        self.assertEqual(m["summary"]["missing_cells"], 1)
+        self.assertTrue(read_json(out / "report_reconciliation.json")["all_match"])
+        self.assertTrue(verify_evidence.verify(out)["all_ok"])
+
+    def test_gbk_and_utf16_files(self):
+        case = self.tmp / "encdir"
+        case.mkdir()
+        write_text(case / "dictionary.md", """# 数据字典
+缺失码: -999, <LOD
+## data_gbk 数据字典
+sample_id: 样品编号
+conc: 浓度；单位 mg/L；QC 范围 0-100 mg/L
+note: 备注
+## data_utf16 数据字典
+sample_id: 样品编号
+conc: 浓度；单位 mg/L；QC 范围 0-100 mg/L
+note: 备注
+""")
+        gbk_text = "sample_id,conc,note\nS-01,2.5,正常\nS-02,<LOD,低于检出限\n"
+        utf16_text = "sample_id,conc,note\nS-01,2.5,正常\nS-03,3.5,备注\n"
+        (case / "data_gbk.csv").write_bytes(gbk_text.encode("gb18030"))
+        (case / "data_utf16.csv").write_bytes(utf16_text.encode("utf-16"))
+        wk, out = self.tmp / "encdir_wk", self.tmp / "encdir_out"
+        code = rc.main(["--auto", str(case), "--workdir", str(wk), "--out", str(out), "--strict"])
+        self.assertEqual(code, 0)
+        with open(out / "cleaned_data_gbk.csv", newline="", encoding="utf-8") as f:
+            g = {r["sample_id"]: r for r in csv.DictReader(f)}
+        with open(out / "cleaned_data_utf16.csv", newline="", encoding="utf-8") as f:
+            u = {r["sample_id"]: r for r in csv.DictReader(f)}
+        self.assertEqual(g["S-01"]["note"], "正常")
+        self.assertEqual(g["S-02"]["note"], "低于检出限")
+        self.assertEqual(g["S-02"]["conc__missing_type"], "低于检出限")
+        self.assertEqual(u["S-03"]["note"], "备注")
+        for p in (out / "cleaned_data_gbk.csv", out / "cleaned_data_utf16.csv"):
+            self.assertNotIn("\ufffd", p.read_text(encoding="utf-8"))
+        m = read_json(out / "report_metrics.json")
+        self.assertEqual(m["summary"]["rows_in"], 4)
+        self.assertEqual(m["summary"]["rows_out"], 4)
+        self.assertEqual(m["summary"]["missing_cells"], 1)
+        ct = read_json(out / "cross_table_report.json")
+        self.assertEqual(ct["keys_total_unique"], 3)
+        self.assertEqual(ct["keys_in_multiple_tables"], 1)
+        self.assertEqual(ct["conflicts_total"], 0)
+        self.assertTrue(read_json(out / "report_reconciliation.json")["all_match"])
+
+    def test_embedded_dictionary_and_required_outputs_id_fallback(self):
+        case = self.tmp / "emb"
+        case.mkdir()
+        write_text(case / "case.json", json.dumps({
+            "id": "case-x",
+            "dictionary": "sample_id: 样品编号\nconc: 质量浓度；单位 mg/L；QC 范围 0-100 mg/L\nnote: 备注",
+            "required_outputs": ["case_id", "cleaned_table", "summary", "quality_report", "review_me"],
+        }, ensure_ascii=False))
+        write_text(case / "data.csv", "sample_id,conc,note\nA1,10,ok\nA2,20,ok\n")
+        wk, out = self.tmp / "emb_wk", self.tmp / "emb_out"
+        code = rc.main(["--auto", str(case), "--workdir", str(wk), "--out", str(out), "--strict"])
+        self.assertEqual(code, 0)
+        res = read_json(out / "result.json")
+        self.assertEqual(res["case_id"], "case-x")          # id 回退
+        oc = res["output_contract"]
+        self.assertEqual(oc["required"], ["case_id", "cleaned_table", "summary", "quality_report", "review_me"])
+        self.assertIn("review_me", oc["unresolved"])
+        self.assertIn("cleaned_table", oc["auto_filled"])
+        self.assertEqual(oc["source"], "case.json")         # 不泄漏绝对路径
+        self.assertFalse(Path(oc["source"]).is_absolute())
+        rules_text = (out / "rules.csv").read_text(encoding="utf-8")
+        self.assertIn("qc_max=100", rules_text)             # 内嵌字典行被解析
+        m = read_json(out / "report_metrics.json")
+        self.assertEqual(m["tables"]["data"]["fields"]["conc"]["stats"]["unit"], "mg/L")
+        self.assertTrue(read_json(out / "report_reconciliation.json")["all_match"])
 
 
 if __name__ == "__main__":
