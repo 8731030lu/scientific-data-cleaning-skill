@@ -1,173 +1,124 @@
 ---
 name: weekly-skill
-description: >
-  Use when the task is scientific data cleaning and processing (科研数据清洗与处理): reading a data
-  dictionary and cleaning workorder, then repairing encoding/delimiter faults, marking missing values
-  (录入缺失/未检测/低于检出限/真值 0), deduplicating near-duplicate key records with conflict logs,
-  parsing dates and converting units reversibly, diagnosing outliers with physical bounds + IQR + MAD
-  and an explicit decision, and delivering a cleaned table plus a field-level quality report whose
-  numbers are recomputed and reconciled against the table. Covers CSV/TSV/Excel/SQLite/PDF tables.
-  Never impute missing values or infer population statistics unless the workorder explicitly requires it.
+description: 科研数据清洗与质量报告 Skill（v3.0.0）。用于处理已发表聚合表的转录数据、数据字典、逐指标单位/QC 规则与清洗工单：修复文件级编码与单元格级乱码、缺失分型（不填补）、数值解析与单位别名/换算、日期 ISO 化、近似主键去重与冲突、异常值三判据与决策、跨表主键对齐、质量报告重算对账与可复现证据链。当任务涉及数据清洗、数据质量报告、缺失/异常/重复/单位/日期/编码故障处置、跨表一致性核对或 output_contract 交付时使用。
 ---
 
-# 科研数据清洗协议 v2.0（Scientific Data Cleaning, verifiable closed-loop）
+# 科研数据清洗协议 v3.0（Scientific Data Cleaning, verifiable closed-loop）
 
-本文件是一套**可执行协议**。你（执行 Agent）对当前科研数据清洗任务必须按本协议执行；协议与任务描述冲突时，以输入材料中的**数据字典与清洗工单**为准，其次才是本协议。
+本 Skill 安装在 `/skills/weekly-skill`。目标：在评测案例上交付**可复核、可复跑、可追溯**的清洗结果：清洗表 + 质量报告 + 逐字段规则/改动/异常/冲突明细 + 对账证据 + `result.json`（含 `output_contract` 全部字段）。
 
-运行时配套资源与 SKILL.md 位于同一目录（如 `/skills/weekly-skill/`）。若能访问，优先使用；若目录不可见或文件缺失，按第 3 节内联规则自行实现，协议效力不受影响。
+> 背景约束（来自题目组织方说明）：案例是**已发表聚合表的真实转录数据**，显式注入了**存储/编码故障**，并配有**数据字典、逐指标单位/QC 规则、明确清洗工单**。**不得推断总体统计量；不得填补缺失或无效源值。** 评分依据隐藏的来源/故障溯源核对；清洗决策必须能从工单/字典/证据追溯。
 
-**版本**: 2.0.0（相对 v1 补强：真重算对账、确定性重跑、日期实现、异常值三判据与决策、重复冲突、LOD 阈值、配置校验、测试与金标准）。
+## 0. 规则优先级
 
-## 0. 适用与不适用
+1. 清洗工单（workorder）逐条要求；
+2. 数据字典（字段含义、单位、QC 范围、缺失码、换算目标）；
+3. `case.json` 的 `output_contract` 字段清单；
+4. 本 SKILL 的兜底默认（保守：只标不猜、只修有证据的故障、不填补、不推断总体）。
 
-- **适用**：清洗/修复科研表格数据（CSV/TSV/Excel/SQLite/PDF 中的表格），材料含数据字典、单位/QC 规则或清洗工单。
-- **不适用**：原始实验数据再分析、统计建模与假设检验、总体参数推断、缺失值填补（除工单明确要求）、论文写作。
-- **核心场景**：本题固定案例是"已发表聚合表转录 + 注入的存储/编码故障 + 字典 + 逐指标单位/QC 规则 + 明确清洗工单"。目标是**忠实恢复**来源表数值并交付可复核证据，不是重新分析实验。
+## 1. 核心十条（内联自足；脚本不可用时也按此执行）
 
-## 1. 六条总原则（每条都影响评分）
+1. **先读后做**：先盘点输入文件、字典、工单、`case.json`，把每条字段规则写明 `basis`（字典/工单行号或原文）。
+2. **不填补、不推断**：缺失/无效源值只标注类型；`<LOD/ND` 只记阈值与语义；绝不填补、不插值、不推断总体。真值 `0` 必须保留为 0。
+3. **有改动必留痕**：数值源列、日期源列、主键源列保持可逆；文本修复的原值放 `<字段>__raw`，所有改动逐条写 `change_log.csv`（row_id/field/raw/new/action/rule_id/basis），规则写 `rules.csv`。
+4. **编码/存储故障双层修复**：文件级 `detect_encoding()`（utf-8-sig→utf-8→gb18030→big5→cp1252→latin-1→utf-16）+ 单元格级 `repair_mojibake()`（cp1252/latin-1↔utf-8/gb18030，最多 2 轮处理双重编码；UTF-8 方向优先）。同时清理零宽字符 `U+200B/200C/200D/FEFF/2060`、NBSP/全角空格与首尾空白。合法拉丁文本（`Müller`/`café`）不得误修；出现 `�` 无法判定时保持原样并标 `encoding_uncertain`。
+5. **缺失分型**：支持 `missing_codes`/`missing_types`/`missing_type`；未显式映射时语义默认：`<LOD/<LOQ/<DL/BDL/低于检出限` → 低于检出限；`ND/未检出` → 未检测；其余非空未识别码 → 录入缺失。空串与缺失码都只标注，`<字段>__missing_type` 记录类型。
+6. **数值解析**：全角数字、千分位、逗号小数点、科学计数法；解析失败标 `parse_errors` 与 `<字段>__parse_flag`，**不修补、不替换**；解析成功写 `<字段>__num`（全精度、去尾零、不用科学计数法）。
+7. **单位与换算**：先把写法归一到规范单位（`mg l-1`/`mg L−1`/`mg·L⁻¹`→`mg/L`；`ug/mL`/`µg/mL`/`ug ml-1`→`μg/mL`；`℃`→`°C`；`uM`→`μM`）。只执行字典/工单规定的 `convert_to`，用 `Decimal` 精确计算并做反向验证（`roundtrip_ok`），新增 `<字段>__<目标单位>` 列，源值源单位保留。单位未知不猜。
+8. **重复与冲突**：按 `dedupe.keys` 规范化主键（`strip/casefold/fullwidth/remove_chars/units`）成组；保留规则 `most_complete/first/last` 必须显式；组内非键字段不一致不静默选值，写 `conflicts.csv` 并标 `needs_review=yes`；被删行写 `dropped.csv`（含保留行与依据）。
+9. **异常值与 QC**：三判据 `bounds`（字典/工单物理上下限）+ `iqr`（Tukey 1.5×IQR）+ `mad`（修正 z，阈值默认 3.5）；默认 `decision=flag` 只标记不改值；只有工单显式授权（`outliers.basis_authorization` 非空）才可 `drop`/`winsorize`，否则自动降级为 `flag`。`outliers.csv` 逐行记录判据、决策、理由、依据。
+10. **单一事实来源与可复跑**：质量报告由脚本从清洗表计算生成，内嵌机器可读指标块（`<<<REPORT_METRICS_JSON>>>`），并与 `report_metrics.json` 同源；`reconcile_outputs()` 重读清洗表重算行数/缺失/解析失败/异常/汇总统计并逐项比对（`report_reconciliation.json`）。`--strict` 下对账不一致退出码 4。数据产物确定性（不含时间戳），易变元数据只进 `run_manifest.json`/`run_log.txt`；失败诚实记入 `failures` 且 `status=partial`。
 
-1. **字典与工单优先**：字段语义、单位、主键、QC 边界一律以数据字典与清洗工单为准；工单步骤顺序即执行顺序。冲突时在规则表记录冲突并写明选择理由。
-2. **不推断、不填补**：缺失值与无效源值保持缺失并标注类型；禁止均值/中位数/回归填补；禁止对聚合表推断总体统计量；「未检测」「低于检出限」「录入缺失」「真值 0」四类严格区分，绝不混同。唯一例外：工单显式授权时做确定性替代（如 LOD/2），并逐格记 change_log。
-3. **有改动必有记录**：每个单元格级改动写 change_log（行 ID、字段、原值、新值、动作、规则号、依据定位）；被去重/剔除的行写 dropped.csv；异常值写 outliers.csv；重复冲突写 conflicts.csv。
-4. **单一事实来源 + 真对账**：质量报告数字由脚本从清洗表生成，**不得手写**；脚本必须重读清洗表重算并逐项比对报告内嵌指标块（不是空断言），不一致即报警、`--strict` 以退出码 4 失败。
-5. **可复跑**：原始快照 + 输入 sha256 + 脚本版本 + 依赖版本 + 随机种子 + 日志；数据产物不含时间戳，**同一输入重跑数据产物逐字节一致**；时间/耗时/命令等易变元数据单独写入 run_manifest.json。
-6. **诚实失败**：失败如实记录、保留部分成果（status=partial 并写限制）、绝不伪造数据或工具输出；对账不通过不得宣称一致。
+## 2. 执行路径（优先一键 `--auto`，必要时人工 CONFIG）
 
-## 2. 标准执行流程（每步有产出；预算纪律见第 6 节）
+### 2.1 一键自动（首选；扫描 `case.json`/字典/工单/数据表 → 推断 CONFIG → 运行 → 填 `output_contract`）
 
-### Step 0 盘点（尽量 1 个请求）
-1. 递归列出 `/input` 全部文件（含隐藏文件），记录路径与字节数；若有 `environment/resources.yaml` 读取之。
-2. 全文读取 `/input/case.json` 与 `/input/task.md`。
-3. 从 case.json 提取：`case_id`、材料清单、`output_contract`（若存在）。最终 result.json 必须包含 output_contract 的**全部字段**（键名一字不差），逐项核对。
-4. 定位并读取数据字典、单位/QC 规则、清洗工单的实际内容（不凭文件名猜测）。
-5. PDF 材料：`pdftotext -layout` 提取实际文本；表格以 PDF 实际文本/渲染页为准；无文本层时用渲染工具逐页出图核对转录。
+```bash
+python /skills/weekly-skill/scripts/run_cleaning.py --auto /input \
+  --workdir /app/work/run --out /app/output --strict
+```
 
-### Step 1 原始快照
-- 只读复制 `/input` 到 `/app/work/raw_snapshot/`，记录每个文件 sha256（run_manifest 自动记录）。
-- 编码判定与分隔符探测由脚本执行并写入日志（见 §3.1）。
+- 支持输入：CSV/TSV（自动编码与分隔符探测）、XLSX（openpyxl）、SQLite（只读 `mode=ro`，自动取首表或按 `query`）。
+- `--auto` 会自动：按字典小节/表名匹配字段单位与 QC 范围（多表同名字段可各自不同单位，写入 `table_fields`）；对多表共有的数值字段选 canonical 单位并自动补 `convert_to`；对多表共享 id 推断 `dedupe` 与 `cross_table`；扫描缺失码；写出 `workdir/auto_config.json`。
+- 运行后自动读取 `case.json` 的 `output_contract`，逐字段核对 `result.json`：已存在的记 `present`，按语义映射自动填充的记 `auto_filled`，无法确定的填 `null` 并记 `unresolved`（**不臆造内容**）；同时写 `output_contract_check.json`。
+- 若运行环境无 pandas：`--auto` 自动回退到 `scripts/minimal_run.py`（纯标准库，支持 CSV/TSV/SQLite，不含图表）。
 
-### Step 2 编写 CONFIG（字段级规则外置）
-1. 先用 `scripts/suggest_config.py <data.csv> --dictionary <dict> --out config_draft.py` 生成草稿（每条规则带"字典 L<行号>: 原文摘录"依据）；再按字典/工单人工核对、补齐、纠错。草稿不得直接当最终配置。
-2. 字段配置 schema（完整示例见 `examples/config_example.py`）：
-   - `case_id`, `inputs`[{name,path,kind(csv|tsv|txt|xlsx|xls|sqlite|db),encoding,sep,query,sheet}], `missing_codes`, `fields{...}`, `dedupe{...}`, `charts[...]`, `workorder[...]`, `seed`。
-   - 字段键：`kind`(id|number|text|date)、`id_field`、`unit`、`qc_min`/`qc_max`、`convert_to{unit,factor}`、`missing_codes`、`missing_types`、`lod_policy`、`date_formats`、`thousands`、`decimal_comma`、`outliers{methods,iqr_k,mad_threshold,decision,basis_authorization,basis}`、`basis`、`note`。
-3. 脚本启动时做 schema 校验（未知键警告、缺键/坏值/未知 kind/sqlite 缺 query 等报错并返回退出码 3）。修正所有 errors 后再运行。
-4. 字典/工单中的未知项标 `unknown` 写入 uncertainty，禁止猜测。
+### 2.2 人工 CONFIG（工单有特殊规则、自动推断不满足时必须使用）
 
-### Step 3 运行与核查
-- 命令：`python scripts/run_cleaning.py <config.py> --workdir /app/work/run --strict`
-- 退出码含义：0 成功；2 无可用输入表（已产出 partial 交付物）；3 配置校验失败；4 对账不一致（--strict）。脚本失败最多重试 2 次，仍失败写入 failures 并保留部分产物。
-- 运行后检查：run_log.txt 的警告/失败 → report_reconciliation.json（必须 all_match=true）→ quality_issues.csv、outliers.csv、conflicts.csv、dropped.csv、change_log.csv → 核对五类处理覆盖情况。
-- 修正后重跑；旧输出自动备份；绝不修改原始快照。
+- 从字典生成草稿：`python scripts/suggest_config.py --case-dir /input --out /app/work/config.py`，按字典核对后再运行：
+  `python scripts/run_cleaning.py /app/work/config.py --workdir /app/work/run --out /app/output --strict`
+- CONFIG 关键键：`case_id`、`inputs`（`path/kind/name/encoding/sep/query`）、`fields`、`table_fields`（逐表覆盖，深合并 `convert_to/outliers/missing_types`）、`missing_codes`、`dedupe`、`outliers`（每字段）、`cross_table`、`charts`、`workorder`、`case_json`、`seed`。
+- 字段核心键：`kind`（id/number/text/date）、`unit`、`qc_min/qc_max`、`convert_to{unit,factor}`、`missing_codes/missing_types/missing_type`、`lod_value/lod_policy`、`date_formats`、`thousands/decimal_comma`、`outliers{methods,iqr_k,mad_threshold,decision,basis_authorization,basis}`、`basis`。
+- 跨表：`cross_table{enabled,keys,key_norm,remove_chars,field_map,canonical_units,compare_fields,basis}`；输出 `cross_table_report.json`、`cross_table_conflicts.csv`、`merged_master.csv`，并在质量报告写入"跨表主键对齐"小节。
 
-### Step 4 统计与图表
-- 仅描述性统计（n、均值、中位数、最小/最大、合计、样本标准差），基于清洗后非缺失有效记录（发生盖帽则用 `__clean`）；每条统计写明假设（样本范围、排除行数、单位、未填补、未推断总体）。
-- 图表类型按 `reference/chart_stat_rules.md` 选择；图数据必须来自清洗表；标题注明来源表与行数；图与表数字同源。
+### 2.3 自检（交付前必做）
 
-### Step 5 交付 `/app/output`
-- 按第 4 节清单输出全部产物；最后汇总 result.json（先完成其他产物再汇总）。
+```bash
+python /skills/weekly-skill/scripts/verify_evidence.py /app/output       # 复验 evidence_manifest.json 的 sha256/bytes
+python -m unittest discover -s /skills/weekly-skill/tests               # 35 项单测 + 金标准（当前版本）
+```
 
-### Step 6 自检（可运行命令，结果写入报告与 result.json）
-1. 单测：`python -m unittest discover -s tests`（应全绿）。
-2. 证据链复验：`python scripts/verify_evidence.py /app/output`（应 all_ok=true）。
-3. 复跑一致性：新目录重跑，比较 run_manifest.json 的 `deterministic_artifacts_sha256` 应完全相同（不含 run_manifest/run_log）。
-4. 对账：`report_reconciliation.json` 的 all_match=true 且 n_mismatch=0。
-5. result.json 含 output_contract 全部字段 + case_id；没有未说明的失败。
+## 3. 字段级兜底规则速查
 
-## 3. 字段级规则（工单未明确时的兜底默认）
-
-### 3.1 编码与分隔符
-- 编码判定顺序：utf-8-sig → utf-8 → gb18030 → big5 → cp1252 → latin-1 → utf-16；取"整文件解码无错误、无替换符"的第一个；全部失败取替换符最少者并记录证据（字节数、错误数、替换符数）。
-- 仅在字节证据明确时修复乱码，逐单元格记 change_log；无证据保持原样并标 `encoding_uncertain`。
-- 分隔符：`sep:"auto"` 用 csv.Sniffer 探测 `, ; \t |`，失败回退逗号并记录证据；TSV 默认 `\t`。
-- 交付统一 UTF-8（CSV 不强制 BOM，run_log 注明）。
-
-### 3.2 缺失值标注（禁止填补）
-- 缺失码与四类分型见 `reference/missing_value_codes.md`。未显式配置 `missing_types` 时的语义默认：`<LOD/<LOQ/<DL/BDL/低于检出限` → 低于检出限；`ND/未检出` → 未检测；其余缺失码 → 录入缺失；显式映射优先。
-- 数值型上限 `"<0.05"` 即使不在缺失码列表也判为低于检出限，0.05 记入 `<字段>__lod_limit` 与 metrics.lod_values。
-- 每处缺失加 `<字段>__missing_type` 列；真值 0 保留为 0；缺失率 = 缺失数/清洗后行数（两位小数%）。
-- LOD 替代仅在 `lod_policy={"mode":"half_lod","authorized_by":"<工单定位>"}` 时执行（LOD/2），记 change_log(action=lod_substitute)，missing_type 仍保留；无授权一律保持删失。
-
-### 3.3 数值与格式
-- 解析前保留原始字符串（源列不动）；解析值写入 `<字段>__num`，解析失败写 `<字段>__parse_flag`（不猜值）。
-- 支持千分位（`thousands`）、小数逗号（`decimal_comma`）、全角数字、科学计数法；用 Decimal 计算，`fmt_dec` 去尾零、不用科学计数法输出。
-- 不做无依据的四舍五入；源列保留使换算可逆。
-
-### 3.4 单位换算
-- 仅执行字典/工单规定的换算；因子写 rules 与 change_log（逐行）。常见因子见 `reference/unit_conversions.md`，不确定标 `unit_uncertain` 并停止该字段换算。
-- 换算列命名 `<字段>__<目标单位>`；用 Decimal 精确计算，并做反向换算验证（`d*factor/factor == d`），结果记 `conversions.roundtrip_ok`。单位不明（unit 为空/unknown）不换算并写入 uncertainty。
-
-### 3.5 重复记录与冲突
-- 主键以字典为准；键规范化 flags：`strip`、`casefold`、`fullwidth`(NFKC)、`remove_chars`（如 [" ","-","_"]）、`collapse_space`；可选 `time_field` + `time_window_seconds` 做时间窗聚类。
-- 组内保留规则以工单为准；默认 `most_complete`（非缺失字段最多者，并列取先出现），可选 `first`/`last`。
-- 组内字段冲突写 `conflicts.csv`：group_key、field、各取值、保留行、保留值、决策、needs_review（非缺失值互相冲突=yes）、依据。数值等价（12.5 vs 12.500）不算冲突。禁止仅按整行字符串完全相等去重。
-
-### 3.6 异常值 / QC（三判据 + 明确决策）
-- 判据（可组合，详见 `reference/outlier_rules.md`）：物理上下限（qc_min/qc_max）；Tukey IQR 围栏（默认 k=1.5，线性插值分位）；MAD 修正 z（|0.6745(x−median)/MAD| > 3.5，MAD=0 不启用）。
-- 默认决策 `flag`：只加 `flag_<字段>`（`outlier(bounds;iqr;mad)`）与 outliers.csv 行，**保留原值不改写**。
-- `drop` / `winsorize` 必须由 `outliers.basis_authorization` 写明工单依据；未授权自动降级为 flag 并写 uncertainty(outlier_decision_downgraded)。drop 行进 dropped.csv(reason=outlier:<字段>)；winsorize 写 `<字段>__winsorized`、`<字段>__clean` 并记 change_log(action=winsorize)。
-- outliers.csv 每行含：行 ID、字段、原值、数值、判据方法、判据阈值、决策、理由、依据。
-
-### 3.7 日期与时间
-- 详见 `reference/date_rules.md`。显式 `date_formats` 解析 → `<字段>__iso`；多格式结果不同标 `date_ambiguous` 不猜；全部失败标 `date_unparsed`；无时区不补时区；原值列保留；逐行记 change_log。
-
-### 3.8 数据库
-- .db/.sqlite：sqlite3 **只读** URI（`file:///...?mode=ro`），查询语句原文写 run_log；导出后按同流程清洗；查询失败记录错误原文（failures），不得重建或补造表。
-
-## 4. 输出物（全部写入 `/app/output`；* 为确定性数据产物）
-
-| 文件 | 内容要求 |
+| 主题 | 规则 |
 |---|---|
-| `cleaned_<表名>.csv` * | UTF-8；行 ID、源列原值、缺失类型列、`__num`/`__iso`/换算/`__clean` 列、flag 列；行序稳定 |
-| `rules.csv` * | 字段级规则表：规则号、字段、动作、参数、依据（字典/工单定位）、影响行数 |
-| `change_log.csv` * | 行 ID、字段、原值、新值、动作、规则号、依据（逐单元格） |
-| `dropped.csv` * | 被去重/剔除行：行 ID、组键、duplicate_of、原因、保留规则、依据 |
-| `outliers.csv` * | 异常行：值、判据、方法、决策、理由、依据 |
-| `conflicts.csv` * | 重复组内冲突字段：各取值、保留行/值、决策、needs_review、依据 |
-| `quality_issues.csv` * | 字段级问题清单：issue_type、count、rate_pct、action、basis |
-| `quality_report.md` * | 总览/字段级问题清单/统计假设/图表/失败与不确定性；内嵌 `<<<REPORT_METRICS_JSON>>>` 机器可读指标块 |
-| `report_metrics.json` * | 全部指标（与报告内嵌块同源） |
-| `report_reconciliation.json` * | 重读清洗表重算的逐项对账结果（all_match、checks、mismatches） |
-| `charts/*.png` * | 案例要求的图；标题注明来源表与行数；PNG 元数据固定以保证确定性 |
-| `scripts/*.py` * | 实际运行的脚本副本 |
-| `evidence_manifest.json` * | 输入/产物 sha256 证据链（`scripts/verify_evidence.py` 可复验） |
-| `result.json` * | case_id + output_contract 全字段 + skill_version + status + sources + uncertainty + change_records + failures |
-| `run_manifest.json` | 易变元数据：created_at、耗时、命令、版本、seed、工单、确定性产物哈希表 |
-| `run_log.txt` | 会话日志：编码证据、警告、错误原文、workorder |
+| 编码/乱码 | 文件级探测后用该编码读；单元格级 `cp1252/latin-1→utf-8`（优先）、`→gb18030`（候选 CJK≥2）；零宽/NBSP/strip；原值 `<字段>__raw`、标记 `<字段>__repair_flag` |
+| 缺失 | 四类分型（录入缺失/低于检出限/未检测/不适用）只标注；`<字段>__missing_type`；空值与缺失码不参与统计；LOD 替代仅在 `lod_policy` 且工单授权时，逐行写 `__lod_limit` 与 change_log |
+| 数值 | 去空白、全角数字映射、千分位/逗号小数、`1.2e3`、`<0.05`（阈值另记）；解析失败不修；真值 0 保留 |
+| 单位 | 别名归一 + 字典规定换算；Decimal；`roundtrip_ok`；`<字段>__<目标单位>`；未知单位跳过换算并标 uncertainty |
+| 去重 | 键规范化后成组；`keep` 显式；冲突表 `conflicts.csv`（values_json/distinct_values_json/needs_review）；`dropped.csv` 记 duplicate_of 与 keep_rule |
+| 异常 | bounds+IQR+MAD 三判据；默认仅 flag；drop/winsorize 需授权，否则降级；`outliers.csv` 含 criterion/decision/rationale/basis |
+| 日期 | 字典 `date_formats` 优先，默认 `YYYY-MM-DD/YYYY/MM/DD/YYYY.MM.DD/YYYY年M月D日`；多格式解析出不同结果时判歧义，`<字段>__date_flag=date_ambiguous:...`，不猜；成功写 `<字段>__iso` |
+| 数据库 | SQLite 只读 URI `file://...?mode=ro`；显式 `query`；坏查询记 failures 继续其余表 |
+| 跨表 | 规范化主键注册；重数字段统一到 canonical unit（可用 `convert_to` 列或内置质量浓度倍率）；重叠字段比对输出 match/mismatch/partial_missing；不自动裁决跨表冲突，写 `cross_table_conflicts.csv` 待人工复核 |
+| 图表 | 仅当 `charts` 配置才画；数据取自清洗表；CJK 字体自动探测；记录 charts/<file> 与行数 |
 
-- 要求可编辑文档（xlsx/docx/pptx）时，同时导出渲染后的 PDF/PNG 预览供检查。
-- 主观判断与待确认项：套用 `templates/uncertainty_register.csv` 逐条登记（decision_id、问题、选定答案、参考答案、来源定位（文件+节+引文）、可接受范围、不确定性、是否需人工确认），并汇总进 `result.json` 的 uncertainty 列表。
-- 部分完成也必须交付：status=partial 并写明限制、失败原文与已完成的产物。
+## 4. 输出物（全部写入 `--out`，默认 `/app/output`；确定性产物可复跑）
+
+| 文件 | 内容 |
+|---|---|
+| `cleaned_<表名>.csv` | 清洗表：原列（文本已修复；源列可逆）+ `__missing_type`/`__num`/`__clean`/`__<目标单位>`/`__iso`/`__parse_flag`/`__repair_flag`/`__raw`/`flag_<字段>` 等派生列 |
+| `rules.csv` | 逐表逐字段规则（action/params/basis/affected_rows），含 unit_alias_normalize、text_repair、outlier_qc |
+| `change_log.csv` | 所有单元格改动（含 encoding_repair/whitespace_normalize/convert/date/winsorize/drop） |
+| `dropped.csv` / `outliers.csv` / `conflicts.csv` | 去重/异常剔除行、异常判据与决策、组内冲突（需复核） |
+| `quality_issues.csv` | 逐字段问题清单（缺失/解析失败/异常/冲突/换算等及动作） |
+| `cross_table_report.json` / `cross_table_conflicts.csv` / `merged_master.csv` | 仅 `cross_table` 启用时：跨表键统计、字段一致性、冲突明细、合并主表 |
+| `quality_report.md` | 人读质量报告；内嵌 `<<<REPORT_METRICS_JSON>>>` 机器可读指标块 |
+| `report_metrics.json` | 同源指标（tables/summary/cross_table） |
+| `report_reconciliation.json` | 重算对账（all_match/n_checks/mismatches/checks） |
+| `evidence_manifest.json` | 输入与全部确定性产物的 sha256/bytes（`verify_evidence.py` 复验） |
+| `result.json` | `case_id`、`skill_version`、`status`、`summary`、`artifacts`、`sources`、`uncertainty`、`change_records`、`failures`、`output_contract`（present/auto_filled/unresolved）与 `output_contract` 字段 |
+| `output_contract_check.json` | 契约字段核对结果（仅 `case_json` 存在时）；`run_manifest.json`/`run_log.txt` 为易变元数据（排除在确定性哈希外） |
 
 ## 5. 异常处理矩阵
 
-| 情形 | 处置 |
+| 情形 | 处理 |
 |---|---|
-| 空表 / 全列缺失 | 产出空/全缺失清洗表与说明性报告；rate 100%；status=partial 并写原因；不编造数据 |
-| 编码无法判定 | 保留原始字节文件；按替换符最少方案试读；标 encoding_uncertain |
-| 单位不明/未知 | 停止该字段换算，标 unit_uncertain 写入 uncertainty |
-| 主键冲突（键非唯一且字典未说明） | 按配置的 keep 规则分组保留并写 conflicts.csv；needs_review=yes 标待人工确认 |
-| 异常值决策未授权 | 降级为 flag，写 uncertainty(outlier_decision_downgraded) |
-| 配置错误（缺键/坏值） | 校验报错并退出码 3，不带着错误配置运行 |
-| 对账不一致 | 报告 mismatch，`--strict` 退出码 4；不得宣称一致 |
-| 文件损坏/不可读/不存在 | 记录错误原文，跳过该文件进 failures；继续处理其余材料 |
-| PDF 无文本层 | 渲染逐页出图核对转录；无法可靠转录标待人工确认 |
-| 查询/工具失败 | 记录命令与错误原文，不重试超过 2 次；计入 failures |
-| 权限不足 | 停止写该路径，报告所需权限，不绕行 |
+| 配置非法（缺 inputs/fields、factor 非数值等） | 退出码 3，打印逐条错误，不产出半成品 |
+| 无可用输入表 | 写空交付物，`status=partial`，退出码 2 |
+| 单个输入缺失/坏文件/坏 SQL | 记 `failures`，继续其余表；最终 `status=partial` |
+| 对账不一致（报告/表/指标被改动） | `report_reconciliation.json` 记 mismatches；`--strict` 退出码 4 |
+| 环境无 pandas | `--auto` 自动回退 `minimal_run.py`（CSV/TSV/SQLite；XLSX 记 failure） |
+| 单位未知/不安全换算 | 跳过换算，标 `unit_uncertain`；报告说明 |
+| drop/winsorize 无工单授权 | 自动降级为 `flag` 并记 warning |
+| 日期歧义 | 不猜，标 `date_ambiguous`，保留原值 |
+| `output_contract` 字段无法映射 | 写 `null`，记入 `unresolved` 与 `output_contract_check.json`，不编造 |
+| PDF 无文本层等无法读取的材料 | 记 `failures`/uncertainty，不凭猜测填写数值 |
+| 权限/路径问题 | 记录错误并诚实失败，不做静默降级或覆盖源文件 |
 
 ## 6. 预算纪律（64 次模型请求 / 900 秒 / 每响应 16384 tokens）
 
-- 全部计算交给脚本；禁止逐行把大文件读进上下文；只读文件头与关键段落。
-- 每案例目标 ≤8 次模型请求：盘点 1、写/核 CONFIG 1–2、运行 1、核查修正 ≤3、交付 1、自检 1。
-- 尽早落盘中间产物与初版 result.json，随后增量完善，防止超时丢分。
+- 优先 `--auto` 一步完成（1–2 次工具调用即可产出全部交付物）；再读 `result.json` 与 `quality_report.md` 摘要核对。
+- 批量读文件、只读关键字段；不把整表/长日志贴进上下文；单个案例模型请求尽量 ≤8 次。
+- 超时优先保证 `result.json` + 清洗表 + 质量报告 + 对账/证据文件完整写入 `/app/output`。
 
 ## 7. 配套资源与命令
 
-- `scripts/run_cleaning.py`：配置驱动流水线（缺失分型/LOD、数值解析、可逆换算、日期 ISO 化、近似主键去重+冲突、IQR/MAD/边界异常诊断与决策、统计、图表、报告、真对账、证据清单）。
-- `scripts/suggest_config.py`：按数据字典推断字段级规则（带行号依据）的 CONFIG 草稿生成器。
-- `scripts/verify_evidence.py`：复验 evidence_manifest.json 的证据链。
-- `benchmark/run_benchmark.py` + `benchmark/baseline_naive.py`：合成故障集上朴素基线 vs Skill 的公平对照（输出 benchmark/report.md）。
-- `tests/`：`python -m unittest discover -s tests`（含金标准 tests/gold/）。
-- `reference/`：`missing_value_codes.md`、`unit_conversions.md`、`outlier_rules.md`、`date_rules.md`、`encoding_repair.md`、`chart_stat_rules.md`。
+- `scripts/run_cleaning.py`（主流水线 v3）、`scripts/units.py`（单位别名/换算）、`scripts/suggest_config.py`（`--case-dir` 自动配置）、`scripts/minimal_run.py`（纯标准库回退）、`scripts/verify_evidence.py`（证据复验）。
+- `reference/`：`missing_value_codes.md`、`unit_conversions.md`、`unit_aliases.csv`、`outlier_rules.md`、`date_rules.md`、`encoding_repair.md`、`chart_stat_rules.md`。
 - `templates/`：`quality_report.md`、`result.json`、`uncertainty_register.csv`、`data_dictionary_template.md`。
-- `examples/`：`synthetic_dirty.csv`（合成故障示意）、`synthetic_dictionary.md`、`config_example.py`、`example_invocation.md`（非正式案例答案）。
+- `examples/`：`synthetic_dirty.csv`、`synthetic_dictionary.md`、`config_example.py`、`example_invocation.md`、`sample_output/`（合成示例输出，供格式参照；非官方数据）。
+- `tests/`：35 项 unittest（`test_pipeline.py` 26 + `test_v3.py` 9）+ `gold/` 金标准哈希；`benchmark/` 合成对照（基线 vs Skill）。
+- 公开仓库：https://github.com/8731030lu/scientific-data-cleaning-skill
+
+> 若评估环境只注入本 SKILL.md 文本、没有脚本目录：直接按第 1 节十条与第 3 节速查人工执行，同样在 `/app/output` 产出清洗表、`report.json` 等契约文件、改动记录与质量报告；保持"不填补、不推断总体、有改动必记录、报告数字与表一致"。

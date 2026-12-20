@@ -1,0 +1,16 @@
+canonical_unit,accepted_spellings_key,scale_to_mg_per_L,notes
+mg/L,mg/l|mg l-1|mg l^-1|mg·l-1|mg·l⁻¹|mg*l-1,1,质量浓度基准
+μg/mL,ug/ml|ug ml-1|µg/ml|μg ml-1|ug·ml-1,1,1 μg/mL = 1 mg/L
+mg/mL,mg/ml|mg ml-1,1000,
+g/L,g/l|g l-1,1000,
+ng/mL,ng/ml|ng ml-1,0.001,
+μg/L,ug/l|ug l-1,0.001,
+ng/L,ng/l|ng l-1,0.000001,
+mg/kg,mg/kg|mg kg-1,,
+μg/kg,ug/kg|ug kg-1|µg/kg,,
+°C,°c|℃,,
+μM,um|uM|µM,,
+mM,mm,,
+%,percent,,
+ppm,ppm,仅当字典确认按水密度等假设
+ppb,ppb,仅当字典确认

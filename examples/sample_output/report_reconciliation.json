@@ -1,0 +1,111 @@
+{
+  "all_match": true,
+  "checks": [
+    {
+      "match": true,
+      "metric": "embedded_equals_metrics_file",
+      "recomputed": true,
+      "reported": true
+    },
+    {
+      "match": true,
+      "metric": "tables.synthetic_dirty.rows_out",
+      "recomputed": 7,
+      "reported": 7
+    },
+    {
+      "match": true,
+      "metric": "tables.synthetic_dirty.dropped_duplicates",
+      "recomputed": 1,
+      "reported": 1
+    },
+    {
+      "match": true,
+      "metric": "tables.synthetic_dirty.dropped_rows_total",
+      "recomputed": 1,
+      "reported": 1
+    },
+    {
+      "match": true,
+      "metric": "tables.synthetic_dirty.conflicts",
+      "recomputed": 1,
+      "reported": 1
+    },
+    {
+      "match": true,
+      "metric": "tables.synthetic_dirty.outliers_total",
+      "recomputed": 2,
+      "reported": 2
+    },
+    {
+      "match": true,
+      "metric": "tables.synthetic_dirty.conc_mgL.missing_count",
+      "recomputed": 3,
+      "reported": 3
+    },
+    {
+      "match": true,
+      "metric": "tables.synthetic_dirty.conc_mgL.parse_errors",
+      "recomputed": 0,
+      "reported": 0
+    },
+    {
+      "match": true,
+      "metric": "tables.synthetic_dirty.conc_mgL.stats.n_valid",
+      "recomputed": 4,
+      "reported": 4
+    },
+    {
+      "match": true,
+      "metric": "tables.synthetic_dirty.conc_mgL.stats.sum",
+      "recomputed": "1362.5",
+      "reported": "1362.5"
+    },
+    {
+      "match": true,
+      "metric": "tables.synthetic_dirty.conc_mgL.stats.min",
+      "recomputed": "0",
+      "reported": "0"
+    },
+    {
+      "match": true,
+      "metric": "tables.synthetic_dirty.conc_mgL.stats.max",
+      "recomputed": "1200",
+      "reported": "1200"
+    },
+    {
+      "match": true,
+      "metric": "tables.synthetic_dirty.conc_mgL.stats.mean",
+      "recomputed": "340.625",
+      "reported": "340.625"
+    },
+    {
+      "match": true,
+      "metric": "tables.synthetic_dirty.conc_mgL.stats.median",
+      "recomputed": "81.25",
+      "reported": "81.25"
+    },
+    {
+      "match": true,
+      "metric": "tables.synthetic_dirty.measured_date.missing_count",
+      "recomputed": 0,
+      "reported": 0
+    },
+    {
+      "match": true,
+      "metric": "tables.synthetic_dirty.note.missing_count",
+      "recomputed": 1,
+      "reported": 1
+    },
+    {
+      "match": true,
+      "metric": "tables.synthetic_dirty.sample_id.missing_count",
+      "recomputed": 0,
+      "reported": 0
+    }
+  ],
+  "mismatches": [],
+  "n_checks": 17,
+  "n_mismatch": 0,
+  "skill_version": "3.0.0"
+}

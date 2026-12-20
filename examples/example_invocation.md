@@ -1,7 +1,22 @@
 # 最小调用示例（合成数据，仅示意，不是任何正式案例的答案）
 
-本示例展示 v2.0 完整调用：合成脏数据 + 合成字典 → 配置（可用 `suggest_config.py` 生成草稿）
-→ 运行 → 输出（含异常值决策、日期 ISO 化、冲突表、真对账、证据清单）。
+本示例展示 v3.0 完整调用：合成脏数据 + 合成字典 → 自动/人工配置 → 运行 → 输出（含编码修复、
+异常值决策、日期 ISO 化、冲突表、跨表对齐、真对账、契约核对、证据清单）。
+
+## 0. 一键自动模式（正式案例首选）
+
+```bash
+python /skills/weekly-skill/scripts/run_cleaning.py --auto /input \
+  --workdir /app/work/run --out /app/output --strict
+```
+
+`--auto` 会扫描 `/input`（case.json / 字典 / 工单 / 数据表），生成 `workdir/auto_config.json` 并运行；
+若 case.json 含 `output_contract`，自动填充/核对并写 `output_contract_check.json`。无 pandas 时自动回退
+`scripts/minimal_run.py`（CSV/TSV/SQLite）。也可先单独查看推断配置：
+
+```bash
+python scripts/suggest_config.py --case-dir /input --out /app/work/auto_config.json
+```
 
 ## 1. 输入（examples/synthetic_dirty.csv + examples/synthetic_dictionary.md）
 
@@ -77,6 +92,7 @@ python scripts/verify_evidence.py examples/work/out
   `all_match=true`（实测 17 项重算核对，n_mismatch=0）。
 - `evidence_manifest.json`：输入与全部产物的 sha256；`verify_evidence.py` 返回 all_ok=true。
 - `run_manifest.json`：created_at/耗时/版本/seed/确定性产物哈希表（重跑一致）。
+- `examples/sample_output/`：上述合成示例的文本输出快照（不含 PNG 图表），仅供格式参照。
 
 以上为示意说明，实际输出以运行结果为准；正式案例按 /input 中的字典与工单写 CONFIG，不得沿用示例参数。
 
@@ -86,3 +102,5 @@ python scripts/verify_evidence.py examples/work/out
 - 脚本对 PDF 表格不直接解析（先 pdftotext/渲染转录，再走本流水线）。
 - 乘法型单位换算受支持；温度等加法型换算需在脚本中显式实现并记 change_log。
 - 未授权时不做 drop/winsorize、不做 LOD 替代、不做任何缺失填补。
+- v3 新增：单元格级乱码修复（证据不足不修）、单位别名归一、跨表对齐（冲突只报告不裁决）、
+  纯标准库回退（无图表/XLSX）。

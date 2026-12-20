@@ -1,0 +1,2 @@
+row_id,table,group_key,duplicate_of,reason,keep_rule,basis
+synthetic_dirty#s-01#2,synthetic_dirty,s01,synthetic_dirty#S-01#1,duplicate,first,示例字典 §2: 样品编号唯一；示例工单 §4 近似重复处理（keep=first 保留先出现的规范记录）

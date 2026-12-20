@@ -1,15 +1,17 @@
 {
   "case_id": "example-synthetic",
-  "skill_version": "2.0.0",
+  "skill_version": "3.0.0",
   "summary": {
-    "cell_changes": 17,
+    "cell_changes": 18,
     "conflicts": 1,
+    "cross_table_conflicts": 0,
     "duplicates_dropped": 1,
     "missing_cells": 4,
     "outliers_flagged": 2,
     "parse_errors": 0,
     "rows_in": 8,
-    "rows_out": 7
+    "rows_out": 7,
+    "text_repairs": 1
   },
   "tables": {
     "synthetic_dirty": {
@@ -22,7 +24,7 @@
         }
       ],
       "cols_in": 4,
-      "cols_out": 18,
+      "cols_out": 20,
       "dropped_rows": 1,
       "duplicates": {
         "conflicts": 1,
@@ -64,6 +66,10 @@
             "std_sample": "576.932892544705",
             "sum": "1362.5",
             "unit": "mg/L"
+          },
+          "text_repairs": {
+            "encoding_repair": 0,
+            "whitespace_normalize": 0
           }
         },
         "measured_date": {
@@ -77,6 +83,10 @@
             "count": 0,
             "lod_values": [],
             "rate_pct": "0.00"
+          },
+          "text_repairs": {
+            "encoding_repair": 0,
+            "whitespace_normalize": 0
           }
         },
         "note": {
@@ -87,6 +97,10 @@
             "count": 1,
             "lod_values": [],
             "rate_pct": "14.29"
+          },
+          "text_repairs": {
+            "encoding_repair": 0,
+            "whitespace_normalize": 0
           }
         },
         "sample_id": {
@@ -95,6 +109,10 @@
             "count": 0,
             "lod_values": [],
             "rate_pct": "0.00"
+          },
+          "text_repairs": {
+            "encoding_repair": 0,
+            "whitespace_normalize": 1
           }
         }
       },

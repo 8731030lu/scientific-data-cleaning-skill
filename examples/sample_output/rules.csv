@@ -1,0 +1,11 @@
+table,rule_id,field,action,params,basis,affected_rows
+synthetic_dirty,enc-sample_id,sample_id,text_repair,encoding_repair=0 whitespace_normalize=1,示例字典 §2: 样品编号，主键,1
+synthetic_dirty,miss-sample_id,sample_id,missing_mark,"codes=['', '-999', '<LOD', 'N/A', 'NA', 'null', 'ＮＡ'] default_type=录入缺失",示例字典 §2: 样品编号，主键,0
+synthetic_dirty,miss-conc_mgL,conc_mgL,missing_mark,"codes=['', '-999', '<LOD', 'N/A', 'NA', 'null', 'ＮＡ'] default_type=录入缺失",示例字典 §3: 浓度，物理范围 0-100 mg/L；示例工单 §3 要求换算为 μg/mL,3
+synthetic_dirty,miss-measured_date,measured_date,missing_mark,"codes=['', '-999', '<LOD', 'N/A', 'NA', 'null', 'ＮＡ'] default_type=录入缺失",示例字典 §4: 采样日期,0
+synthetic_dirty,miss-note,note,missing_mark,"codes=['', '-999', '<LOD', 'N/A', 'NA', 'null', 'ＮＡ'] default_type=录入缺失",示例字典 §5: 备注,1
+synthetic_dirty,num-conc_mgL,conc_mgL,numeric_parse,unit=mg/L thousands=None decimal_comma=False,示例字典 §3: 浓度，物理范围 0-100 mg/L；示例工单 §3 要求换算为 μg/mL,0
+synthetic_dirty,conv-conc_mgL,conc_mgL,unit_convert,mg/L -> μg/mL factor=1 roundtrip_ok=True,示例字典 §3: 浓度，物理范围 0-100 mg/L；示例工单 §3 要求换算为 μg/mL,5
+synthetic_dirty,date-measured_date,measured_date,date_normalize,formats=11 parsed=8 ambiguous=0 unparsed=0,示例字典 §4: 采样日期,8
+synthetic_dirty,dedupe,sample_id,deduplicate,"keys=['sample_id'] keep=first norm=['strip', 'casefold', 'fullwidth'] remove=[' ', '-', '_'] time_window=None",示例字典 §2: 样品编号唯一；示例工单 §4 近似重复处理（keep=first 保留先出现的规范记录）,1
+synthetic_dirty,qc-conc_mgL,conc_mgL,outlier_qc,"methods=['bounds', 'iqr', 'mad'] qc_min=0 qc_max=100 iqr_k=1.5 mad_threshold=3.5 decision=flag",示例字典 §3: 浓度，物理范围 0-100 mg/L；示例工单 §3 要求换算为 μg/mL; outliers.basis=示例工单 §5: 默认只标记，不删除不盖帽,2

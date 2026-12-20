@@ -1,0 +1,2 @@
+table,group_key,field,values_json,distinct_values_json,kept_row,kept_value,decision,needs_review,basis
+synthetic_dirty,s01,note,"["""", ""duplicate of S-01 with space/case noise""]","["""", ""duplicate of S-01 with space/case noise""]",synthetic_dirty#S-01#1,,kept_row_by_first,no,示例字典 §2: 样品编号唯一；示例工单 §4 近似重复处理（keep=first 保留先出现的规范记录）

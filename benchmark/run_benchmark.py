@@ -28,8 +28,8 @@ ROWS = [
     ["S-02", "-999", "2023/1/6", "missing sentinel"],
     ["S-03", "0", "2023-01-07", "true zero"],
     ["S-04", "<LOD", "2023-01-08", "below detection limit"],
-    ["S-05", "1.2e3", "2023-01-09", "scientific notation high"],
-    ["S-06", "150", "2023-01-10", "out of range (QC max 100)"],
+    ["S-05", "1.2e3", "2023-01-09", "scientific notation high 10Â°C"],
+    ["S-06", "150", "2023-01-10", "out of range (QC max 100) Î¼g/mL"],
     ["S-07", "ＮＡ", "2023-01-11", "fullwidth NA"],
     ["S-08", "7.5", "2023-01-12", "orig"],
     ["S 08", "7.5", "2023-01-12", "orig (space noise duplicate)"],
@@ -45,6 +45,7 @@ TRUTH = {
     "true_zero_id": "S-03",
     "outlier_ids_expected": ["S-05", "S-06"],
     "valid_numeric_rows": 6,                   # S-01,S-03,S-05,S-06,S-08,S-09
+    "text_repairs_expected": 3,                # S-05 10Â°C、S-06 Î¼g/mL + s-01 行尾空白
 }
 
 CONFIG = {
@@ -54,8 +55,8 @@ CONFIG = {
     "missing_codes": ["", "-999", "NA", "N/A", "null", "<LOD", "ＮＡ"],
     "fields": {
         "sample_id": {"kind": "id", "id_field": True, "basis": "合成真值: 主键"},
-        "conc_mgL": {"kind": "number", "unit": "mg/L", "qc_min": 0, "qc_max": 100,
-                     "convert_to": {"unit": "μg/mL", "factor": "1"},
+        "conc_mgL": {"kind": "number", "unit": "mg l-1", "qc_min": 0, "qc_max": 100,
+                     "convert_to": {"unit": "ug/mL", "factor": "1"},
                      "missing_types": {"-999": "录入缺失", "<LOD": "低于检出限", "ＮＡ": "录入缺失"},
                      "outliers": {"methods": ["bounds", "iqr", "mad"], "iqr_k": "1.5",
                                   "mad_threshold": "3.5", "decision": "flag",
@@ -141,6 +142,7 @@ def evaluate_skill(out: Path):
             if num != "" and conv != "" and Decimal(conv) == Decimal(num):
                 conv_ok += 1
     rec = json.loads((out / "report_reconciliation.json").read_text(encoding="utf-8"))
+    metrics = json.loads((out / "report_metrics.json").read_text(encoding="utf-8"))
     return {
         "rows_out": len(rows),
         "missing_correct": missing_ok,
@@ -151,6 +153,7 @@ def evaluate_skill(out: Path):
         "conversion_correct_rows": conv_ok,
         "report_consistent": bool(rec["all_match"]),
         "reconciliation_checks": rec["n_checks"],
+        "text_repairs": metrics["summary"].get("text_repairs", 0),
     }
 
 
@@ -189,6 +192,7 @@ def evaluate_baseline(out: Path):
         "rows_out_reported": int(rep["rows_out_reported"]),
         "filled_with_column_mean": rep["filled_with_column_mean"],
         "fill_value_mean": rep["fill_value_mean"],
+        "text_repairs": 0,
     }
 
 
@@ -222,7 +226,7 @@ def main():
         L.append(f"- 期望异常标记：{'/'.join(TRUTH['outlier_ids_expected'])}（物理范围 0–100 mg/L + 分布诊断）")
         L.append(f"- 有效数值行 {TRUTH['valid_numeric_rows']} 行须完成 mg/L→μg/mL 换算且可逆\n")
         L.append("## 对照结果\n")
-        L.append("| 指标 | 朴素基线 | Skill 流水线 (v2.0) |")
+        L.append("| 指标 | 朴素基线 | Skill 流水线 (v3.0) |")
         L.append("|---|---|---|")
         L.append(f"| 输出行数（期望 {TRUTH['rows_out_expected']}） | {bs['rows_out']} | {sk['rows_out']} |")
         L.append(f"| 缺失格正确标注/保持缺失（期望 {TRUTH['missing_cells_conc']}） | {bs['missing_correct']} | {sk['missing_correct']} |")
@@ -231,6 +235,7 @@ def main():
         L.append(f"| 近似重复残留行 | {bs['extra_duplicate_rows_remaining']} | {0 if sk['rows_out'] == TRUTH['rows_out_expected'] else '?'} |")
         L.append(f"| 异常值正确标记（期望 {len(TRUTH['outlier_ids_expected'])}） | {bs['outliers_flagged_total']} | {sk['outliers_flagged_correct']} |")
         L.append(f"| 单位换算正确行（期望 {TRUTH['valid_numeric_rows']}） | {bs['conversion_correct_rows']} | {sk['conversion_correct_rows']} |")
+        L.append(f"| 乱码/空白修复单元格（期望 {TRUTH['text_repairs_expected']}） | {bs['text_repairs']} | {sk['text_repairs']} |")
         L.append(f"| 报告数字与表一致 | {bs['report_consistent']}（报告 {bs['rows_out_reported']} 行 vs 表 {bs['rows_out']} 行） | {sk['report_consistent']}（{sk['reconciliation_checks']} 项重算核对） |")
         L.append(f"| 重跑产物逐字节一致 | {bs_deterministic} | {sk_deterministic}（{sk_hash_count} 个数据产物） |")
         L.append("")
@@ -246,8 +251,13 @@ def main():
         L.append("- 缺失四类分型且不填补（`tests/test_pipeline.py` 对应用例）；`<LOD` 记检出限，替代须工单授权。")
         L.append("- 近似主键去重（空白/连字符/全角/大小写）+ 组内冲突表 conflicts.csv；keep 规则显式。")
         L.append("- 异常值：物理上下限 + Tukey IQR + MAD 修正 z；outliers.csv 记录判据/决策/理由；默认只 flag。")
-        L.append("- 单位换算 Decimal 精确计算并做反向换算验证（roundtrip_ok）；原值列保留可逆。")
+        L.append("- 单位换算 Decimal 精确计算并做反向换算验证（roundtrip_ok）；原值列保留可逆；"
+                 "配置里的 `mg l-1`/`ug/mL` 等写法先经单位别名归一化。")
+        L.append("- 单元格级乱码修复（cp1252/latin-1→UTF-8/GB18030，迭代处理双重编码）与零宽/NBSP 清理，"
+                 "改动逐条写入 change_log，原值保存在 `<field>__raw`。")
         L.append("- 质量报告数字由脚本生成并与清洗表重算核对（report_reconciliation.json）；重跑确定。")
+        L.append("- 跨表主键对齐（cross_table_report.json / merged_master.csv / cross_table_conflicts.csv）"
+                 "与 output_contract 自动填充、纯标准库回退（minimal_run.py）见 `tests/test_v3.py`。")
         L.append("")
         L.append("## 复现\n")
         L.append("```bash\npython benchmark/run_benchmark.py\npython -m unittest discover -s tests\n```")

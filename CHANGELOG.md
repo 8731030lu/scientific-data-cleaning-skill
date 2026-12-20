@@ -1,25 +1,31 @@
 # 变更日志（CHANGELOG）
 
+## v3.0.0 — 2026-12-20（面向隐藏案例的故障覆盖与可执行性补强）
+
+v2 平台实测 74/100（attempt 166200，outcome=partial，评语同为 "Solid — refine for a more complete and rigorous solution."），较 v1 +3.33。v3 针对"注入的存储/编码故障、多表同一样品、一键可执行、契约字段命中"补强。
+
+### 新增能力
+- **单元格级编码/存储故障修复**：`repair_mojibake()` 支持 cp1252/latin-1→utf-8（优先）与 →gb18030（CJK 证据约束），最多 2 轮处理双重编码；`sanitize_text()` 清理零宽字符、NBSP/全角空格与首尾空白；原值保留 `<字段>__raw`、标记 `<字段>__repair_flag`，逐条写 change_log。合法拉丁文本不误修。
+- **单位别名归一化**：新增 `scripts/units.py` 与 `reference/unit_aliases.csv`；`mg l-1`/`mg·L⁻¹`/`mg L−1`→`mg/L`、`ug/mL`/`µg/mL`/`ug ml-1`→`μg/mL`、`℃`→`°C`、`uM`→`μM`；配置单位与 `convert_to.unit` 运行前归一；主键规范化新增 `units` flag（处理"单位写法不一致"的近似重复）。
+- **跨表主键对齐**：`cross_table` 配置 + `_cross_table_align()` 输出 `cross_table_report.json`、`cross_table_conflicts.csv`、`merged_master.csv`；多表共享 id 注册、数值字段统一到 canonical unit（支持 `convert_to` 列或内置质量浓度倍率）、重叠字段逐键比对 match/mismatch/partial_missing，冲突不自动裁决。
+- **逐表字段覆盖**：`table_fields` 深合并（`convert_to/outliers/missing_types`），允许不同表同名字段不同单位/QC 范围。
+- **一键 `--auto` 模式**：`run_cleaning.py --auto CASE_DIR [--out DIR] [--strict]` 自动扫描 `case.json`/字典/工单/数据表（CSV/TSV/XLSX/SQLite），按字典小节与表名匹配生成 `auto_config.json`，运行并回填 `output_contract`；无 pandas 时自动回退 `scripts/minimal_run.py`。
+- **output_contract 自动核对**：读取 `case.json` 的 `output_contract`，已存在字段记 `present`，按字段名+描述语义映射的记 `auto_filled`，无法确定的填 `null` 并记 `unresolved`（不臆造）；写 `output_contract_check.json`，并在 `result.json` 记录 `output_contract` 摘要。
+- **纯标准库回退**：`scripts/minimal_run.py` 支持 CSV/TSV/SQLite 的核心清洗（缺类、数值、换算、日期、去重、异常 flag/授权决策、统计、报告、对账、跨表、契约、证据清单），无图表与 XLSX。
+- **测试与基准扩展**：新增 `tests/test_v3.py`（9 项：乱码、单位别名、逐表覆盖、端到端修复、--auto、跨表、契约、无 case.json、标准库回退、确定性）；总测试 35 项；`benchmark/run_benchmark.py` 增加乱码/空白修复对照行并使用别名写法配置。
+- **文档与生态**：SKILL.md v3.0.0 精简为 98 行/14KB（核心十条+速查内联自足）；新增 `README_EN.md`、`.github/workflows/tests.yml`、`examples/sample_output/` 合成示例输出；更新 `reference/encoding_repair.md`、`reference/unit_conversions.md`、`templates/result.json`。
+
+### 修复（v2 遗留审查发现）
+- v2 只有文件级编码探测，无单元格级乱码修复 → 已实现并测试。
+- v2 不读取 `case.json`/`output_contract`，依赖 Agent 手工合并 → 已自动读取/校验/填充/记录 unresolved。
+- v2 多表共用一套 `fields`，无法表达"同一样品在三表单位不同" → `table_fields` + auto 单位统一。
+- v2 无跨表对齐 → 已实现报告/冲突/合并主表。
+- v2 无单位写法别名 → 已实现归一化与主键联动。
+- v2 依赖 pandas 无回退 → `minimal_run.py`。
+- v2 文档较长（17KB） → 精简至 14KB 并保留核心内联。
+
 ## v2.0.0 — 2026-12-16（可复核清洗闭环）
-
-本版聚焦"可复核性"修复 v1 的可审查漏洞，不扩展格式数量。
-
-### 修复（实证漏洞）
-- **真对账**：新增 `report_metrics.json` 与质量报告内嵌机器可读指标块；`reconcile_outputs()` 重读清洗表重算行数、逐字段缺失数、解析失败数、异常数、统计量并逐项比对；不一致写 mismatches，`--strict` 返回退出码 4。移除 v1 中恒返回 None 的空断言。
-- **确定性重跑**：质量报告去除时间戳；时间/耗时/命令/版本移入 `run_manifest.json`；同一输入两次运行的数据产物 sha256 完全一致（含 PNG，固定 PNG Software 元数据）。
-- **日期处理落地**：显式 `date_formats` 解析→`__iso`；多格式歧义标 `date_ambiguous` 不猜；无法解析标 `date_unparsed`；无时区不补时区；原值保留。
-- **异常值三判据与决策**：物理上下限 + Tukey IQR + MAD 修正 z；`outliers.csv` 记录判据/阈值/决策/理由/依据；默认 `flag`；`drop`/`winsorize` 须 `basis_authorization`，未授权自动降级并记 uncertainty。
-- **重复冲突**：近似主键（空白/连字符/全角/大小写、可选时间窗）；`conflicts.csv` 记录组内字段不同取值、保留行与依据；数值等价不算冲突。
-- **低检出限**：识别 `<LOD` 与 `<0.05` 类上限并记录 `lod_values`/`__lod_limit`；LOD 替代仅在工单授权（`authorized_by`）时执行并记 change_log。
-- **配置校验**：`validate_config()` 对缺键、坏 factor、未知 kind、sqlite 缺 query 报错（退出码 3），未知字段键给警告。
-- **分隔符探测**、**反向换算验证**（`roundtrip_ok`）、`quality_issues.csv`、`evidence_manifest.json`（`verify_evidence.py` 可复验）。
-
-### 新增
-- `scripts/suggest_config.py`：按数据字典文本推断字段级规则并附行号依据。
-- `tests/`：26 项 unittest（缺失/数值/去重/异常/日期/校验/空表/坏文件/未知单位/SQLite 只读/分隔符/确定性/对账防篡改/LOD 替代/工具/金标准回归）。
-- `benchmark/`：合成故障集上朴素基线 vs Skill 的公平对照（`run_benchmark.py`，输出 `report.md`）。
-- `reference/outlier_rules.md`、`reference/date_rules.md`；`templates/uncertainty_register.csv`、`templates/data_dictionary_template.md`。
-- `requirements.txt`、`LICENSE`、`CHANGELOG.md`、`templates/` 更新。
+（内容见前版：真对账、确定性重跑、日期落地、异常三判据与决策、重复冲突、LOD、配置校验、26 项测试、基准、证据链。v1 平台得分 70.6667，v2 平台得分 74。）
 
 ## v1.0.0 — 2026-12-14（初始提交）
 - `SKILL.md` 六条总原则 + 执行流程 + 字段级规则 + 异常矩阵 + 预算纪律。

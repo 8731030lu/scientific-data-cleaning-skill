@@ -46,7 +46,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation, getcontext
 from pathlib import Path
 
-SKILL_VERSION = "2.0.0"
+SKILL_VERSION = "3.0.0"
 getcontext().prec = 28
 
 LOG_LINES = []
@@ -356,6 +356,8 @@ def normalize_key(s: str, flags, remove_chars) -> str:
     t = str(s or "")
     if "fullwidth" in flags:
         t = unicodedata.normalize("NFKC", t)
+    if "units" in flags:
+        t = canonicalize_units_in_text(t)
     t = t.strip()
     for ch in remove_chars or []:
         t = t.replace(ch, "")
@@ -366,9 +368,87 @@ def normalize_key(s: str, flags, remove_chars) -> str:
     return t
 
 
+# ============================================================ v3: 单元格级编码/文本修复与单位别名
+
+MOJI_INDICATORS = ("Ã", "Â", "â€", "Î", "Ï", "Ð", "ð", "\ufffd")
+ZERO_WIDTH_CHARS = {"\u200b", "\u200c", "\u200d", "\ufeff", "\u2060"}
+
+
+def _cjk_count(s: str) -> int:
+    return sum(1 for c in s if "\u4e00" <= c <= "\u9fff")
+
+
+def _moji_indicator_count(s: str) -> int:
+    return sum(s.count(k) for k in MOJI_INDICATORS)
+
+
+def repair_mojibake(s: str):
+    """单元格级乱码修复（证据级，最多 2 轮处理双重编码）。
+
+    返回 (repaired, evidence|None)。候选变换：cp1252/latin-1 -> utf-8/gb18030。
+    仅在候选解码成功、无替换符、无控制字符、乱码指标减少（或 CJK 增加）且长度不增时接受；
+    GBK 方向要求 CJK 数 >=2 且 ASCII 字母不多于 CJK（避免把 Müller 之类的合法拉丁文本误修）。
+    """
+    cur = s
+    chains = []
+    for _ in range(2):
+        best_utf8 = (None, None, 0)
+        best_gbk = (None, None, 0)
+        for src in ("cp1252", "latin-1"):
+            try:
+                b = cur.encode(src)
+            except Exception:
+                continue
+            for dst in ("utf-8", "gb18030"):
+                try:
+                    t = b.decode(dst)
+                except Exception:
+                    continue
+                if t == cur or "\ufffd" in t:
+                    continue
+                if any(ord(c) < 32 and c not in "\t\n\r" for c in t):
+                    continue
+                if dst == "gb18030":
+                    if _cjk_count(t) < 2:
+                        continue
+                    if sum(1 for c in t if c.isascii() and c.isalpha()) > _cjk_count(t):
+                        continue
+                gain = (_moji_indicator_count(cur) - _moji_indicator_count(t)) * 3 \
+                    + (_cjk_count(t) - _cjk_count(cur)) * 2
+                if gain <= 0 or len(t) > len(cur):
+                    continue
+                if dst == "utf-8" and gain > best_utf8[2]:
+                    best_utf8 = (t, f"{src}->{dst}", gain)
+                elif dst == "gb18030" and gain > best_gbk[2]:
+                    best_gbk = (t, f"{src}->{dst}", gain)
+        # 优先 UTF-8 方向（可迭代修复双重编码）；仅当 UTF-8 方向无可行候选时才走 GB18030
+        best = best_utf8 if best_utf8[0] is not None else best_gbk
+        if best[0] is None:
+            break
+        cur = best[0]
+        chains.append(best[1])
+    if not chains:
+        return s, None
+    return cur, ";".join(chains)
+
+
+def sanitize_text(s: str) -> str:
+    """清除零宽字符、NBSP/全角空格，去除首尾空白。"""
+    t = s.replace("\u00a0", " ").replace("\u3000", " ")
+    for zw in ZERO_WIDTH_CHARS:
+        t = t.replace(zw, "")
+    return t.strip()
+
+
+from units import (  # noqa: E402  (同目录模块，随 Skill 一起分发)
+    CANONICAL_UNITS, UNIT_CANON_BY_KEY, UNIT_PHRASE_RE,
+    canonical_unit, canonicalize_units_in_text, unit_conversion_factor, _unit_key,
+)
+
+
 # ============================================================ 读取主循环
 
-def run(cfg: dict, workdir: Path, strict: bool = False) -> int:
+def run(cfg: dict, workdir: Path, strict: bool = False, out_dir=None) -> int:
     import pandas as pd
 
     t0 = time.time()
@@ -381,11 +461,14 @@ def run(cfg: dict, workdir: Path, strict: bool = False) -> int:
     for w in warnings:
         log("CONFIG 警告: " + w)
 
-    out = workdir / "out"
-    if out.exists():
-        backup = workdir / f"out.backup.{datetime.now().strftime('%Y%m%d%H%M%S')}"
-        shutil.move(str(out), str(backup))
-        log(f"旧输出目录备份为 {backup}")
+    out = Path(out_dir).resolve() if out_dir else workdir / "out"
+    if out.exists() and any(out.iterdir()):
+        backup = out.parent / f"{out.name}.backup.{datetime.now().strftime('%Y%m%d%H%M%S')}"
+        try:
+            shutil.move(str(out), str(backup))
+            log(f"旧输出目录备份为 {backup}")
+        except Exception as exc:
+            log(f"旧输出目录备份失败（继续覆盖）: {exc}")
     out.mkdir(parents=True, exist_ok=True)
     (out / "charts").mkdir(exist_ok=True)
     (out / "scripts").mkdir(exist_ok=True)
@@ -397,6 +480,42 @@ def run(cfg: dict, workdir: Path, strict: bool = False) -> int:
     case_id = cfg.get("case_id", "unknown")
     base_dir = Path(cfg.get("_base_dir", "."))
     fields = cfg.get("fields", {})
+    # v3: 单位别名归一化（ug/mL -> μg/mL、mg l-1 -> mg/L、mg·L⁻¹ -> mg/L 等）
+    unit_alias_notes = []
+    for _fname, _fc in fields.items():
+        if not isinstance(_fc, dict):
+            continue
+        if _fc.get("unit") is not None:
+            _cu = canonical_unit(_fc.get("unit"))
+            if _cu != _fc.get("unit"):
+                unit_alias_notes.append({"field": _fname, "from": _fc.get("unit"), "to": _cu})
+                _fc["unit"] = _cu
+        _conv = _fc.get("convert_to")
+        if isinstance(_conv, dict) and _conv.get("unit") is not None:
+            _cu2 = canonical_unit(_conv.get("unit"))
+            if _cu2 != _conv.get("unit"):
+                _conv["unit"] = _cu2
+    # v3: 逐表字段覆盖（table_fields）中的单位别名归一化
+    table_fields_overrides = cfg.get("table_fields", {}) or {}
+    for _tname, _tf in table_fields_overrides.items():
+        if not isinstance(_tf, dict):
+            continue
+        for _fname, _fc in _tf.items():
+            if not isinstance(_fc, dict):
+                continue
+            if _fc.get("unit") is not None:
+                _cu = canonical_unit(_fc.get("unit"))
+                if _cu != _fc.get("unit"):
+                    unit_alias_notes.append({"table": _tname, "field": _fname,
+                                             "from": _fc.get("unit"), "to": _cu})
+                    _fc["unit"] = _cu
+            _conv = _fc.get("convert_to")
+            if isinstance(_conv, dict) and _conv.get("unit") is not None:
+                _cu2 = canonical_unit(_conv.get("unit"))
+                if _cu2 != _conv.get("unit"):
+                    _conv["unit"] = _cu2
+    if unit_alias_notes:
+        log(f"单位别名归一化: {unit_alias_notes}")
     missing_codes = set(cfg.get("missing_codes", ["", "NA", "N/A", "null", "NULL", "None"]))
     dedupe_cfg = cfg.get("dedupe", None)
     charts_cfg = cfg.get("charts", [])
@@ -440,7 +559,8 @@ def run(cfg: dict, workdir: Path, strict: bool = False) -> int:
             continue
         log(f"  {note}; shape={df.shape}; columns={list(df.columns)}")
         for col in df.columns:
-            if col not in fields:
+            declared_cols = set(fields) | set((table_fields_overrides.get(name, {}) or {}).keys())
+            if col not in declared_cols:
                 rules.append({"table": name, "rule_id": "unmapped-col", "field": col,
                               "action": "preserve_untouched",
                               "params": "字段未在 fields 配置中声明，原样保留不解析",
@@ -456,9 +576,11 @@ def run(cfg: dict, workdir: Path, strict: bool = False) -> int:
     for name, df in frames.items():
         log(f"清洗表 {name} (行数 {len(df)})")
         df = df.copy()
+        # v3: 合并全局 fields 与本表 table_fields 覆盖（允许不同表同名字段不同单位/规则）
+        tfields = _merged_fields_for_table(fields, cfg, name)
         n_rows_in = len(df)
         n_cols_in = len(df.columns)
-        id_field = next((f for f, c in fields.items() if c.get("id_field") and f in df.columns), None)
+        id_field = next((f for f, c in tfields.items() if c.get("id_field") and f in df.columns), None)
         df.insert(0, "__row_id__", [f"{name}#{i+1}" for i in range(len(df))])
 
         def rid(i: int) -> str:
@@ -482,8 +604,51 @@ def run(cfg: dict, workdir: Path, strict: bool = False) -> int:
             "dropped_rows": 0, "outliers_total": 0, "charts": [],
         }
 
+        for ua in unit_alias_notes:
+            if ua.get("table") not in (None, name):
+                continue
+            rules.append({"table": name, "rule_id": f"unit-alias-{ua['field']}", "field": ua["field"],
+                          "action": "unit_alias_normalize", "params": f"{ua['from']} -> {ua['to']}",
+                          "basis": "unit alias table (reference/unit_aliases.csv)", "affected_rows": 0})
+
+        # ---- 0) 单元格级编码/文本修复（乱码、零宽字符、NBSP/全角空格）
+        for field, fc in tfields.items():
+            if field not in df.columns:
+                continue
+            orig = df[field].tolist()
+            n_moji = n_ws = 0
+            raw_col, flag_col = f"{field}__raw", f"{field}__repair_flag"
+            for i, raw_v in enumerate(orig):
+                sv = "" if raw_v is None else str(raw_v)
+                base_t = sanitize_text(sv)
+                repaired, chain = repair_mojibake(base_t)
+                cleaned_t = sanitize_text(repaired)
+                if cleaned_t == sv:
+                    continue
+                if raw_col not in df.columns:
+                    df[raw_col] = orig
+                    df[flag_col] = ""
+                df.at[i, field] = cleaned_t
+                if chain:
+                    df.at[i, flag_col] = f"encoding_repair:{chain}"
+                    log_change(i, field, sv, cleaned_t, "encoding_repair", f"enc-{field}",
+                               f"mojibake指标 {_moji_indicator_count(sv)}->{_moji_indicator_count(cleaned_t)}; chain={chain}")
+                    n_moji += 1
+                else:
+                    df.at[i, flag_col] = "whitespace_normalize"
+                    log_change(i, field, sv, cleaned_t, "whitespace_normalize", f"ws-{field}",
+                               "零宽字符/NBSP/首尾空白清理")
+                    n_ws += 1
+            fm = table_metrics["fields"].setdefault(field, {})
+            fm["text_repairs"] = {"encoding_repair": n_moji, "whitespace_normalize": n_ws}
+            if n_moji or n_ws:
+                rules.append({"table": name, "rule_id": f"enc-{field}", "field": field,
+                              "action": "text_repair",
+                              "params": f"encoding_repair={n_moji} whitespace_normalize={n_ws}",
+                              "basis": fc.get("basis", ""), "affected_rows": n_moji + n_ws})
+
         # ---- 1) 缺失值标注（不填补）
-        for field, fc in fields.items():
+        for field, fc in tfields.items():
             if field not in df.columns:
                 rules.append({"table": name, "rule_id": f"miss-{field}", "field": field,
                               "action": "missing_mark", "params": "字段不在表中",
@@ -552,7 +717,7 @@ def run(cfg: dict, workdir: Path, strict: bool = False) -> int:
 
         # ---- 2) 数值解析 + 单位换算（不修改源列）
         lod_substitutions = {}
-        for field, fc in fields.items():
+        for field, fc in tfields.items():
             if field not in df.columns or fc.get("kind") != "number":
                 continue
             num_col, err_col, unit_col = f"{field}__num", f"{field}__parse_flag", f"{field}__unit"
@@ -640,7 +805,7 @@ def run(cfg: dict, workdir: Path, strict: bool = False) -> int:
                               "basis": fc.get("basis", ""), "affected_rows": n_conv})
 
         # ---- 3) 日期解析（ISO 化；歧义不猜）
-        for field, fc in fields.items():
+        for field, fc in tfields.items():
             if field not in df.columns or fc.get("kind") != "date":
                 continue
             fmts = fc.get("date_formats") or [
@@ -745,7 +910,7 @@ def run(cfg: dict, workdir: Path, strict: bool = False) -> int:
                     n_groups += 1
                     if keep_rule == "most_complete":
                         def score(i):
-                            return sum(1 for c in fields
+                            return sum(1 for c in tfields
                                        if c in df.columns and df.at[i, c] not in ("", None))
                         keeper = max(idxs, key=score)  # max() 并列时取先出现者
                     elif keep_rule == "last":
@@ -754,15 +919,16 @@ def run(cfg: dict, workdir: Path, strict: bool = False) -> int:
                         keeper = idxs[0]
                     # 组内字段冲突检测（数值字段按数值等价比较：12.5 == 12.500 不算冲突）
                     compare_fields = dedupe_cfg.get("compare_fields") or [
-                        f for f in fields if f in df.columns and f not in keys]
+                        f for f in tfields if f in df.columns and f not in keys]
                     for f in compare_fields:
                         if f not in df.columns:
                             continue
+
                         def _cval(i):
                             raw_v = str(df.at[i, f]).strip()
-                            if fields.get(f, {}).get("kind") == "number" and raw_v != "":
-                                d_, e_ = parse_decimal(raw_v, fields[f].get("thousands"),
-                                                       bool(fields[f].get("decimal_comma", False)))
+                            if tfields.get(f, {}).get("kind") == "number" and raw_v != "":
+                                d_, e_ = parse_decimal(raw_v, tfields[f].get("thousands"),
+                                                       bool(tfields[f].get("decimal_comma", False)))
                                 if d_ is not None:
                                     return fmt_dec(d_)
                             return raw_v
@@ -798,7 +964,7 @@ def run(cfg: dict, workdir: Path, strict: bool = False) -> int:
 
         # ---- 5) 异常值 / QC 决策（物理上下限 + IQR + MAD）
         outlier_drop_ids = []
-        for field, fc in fields.items():
+        for field, fc in tfields.items():
             if field not in df.columns or fc.get("kind") != "number":
                 continue
             ocfg = normalize_outlier_cfg(fc, warnings, field)
@@ -917,7 +1083,7 @@ def run(cfg: dict, workdir: Path, strict: bool = False) -> int:
                           "affected_rows": flagged})
 
         # ---- 6) 描述性统计（仅清洗后非缺失有效记录；不推断总体）
-        for field, fc in fields.items():
+        for field, fc in tfields.items():
             if fc.get("kind") != "number" or f"{field}__num" not in df.columns:
                 continue
             clean_col = f"{field}__clean"
@@ -981,6 +1147,11 @@ def run(cfg: dict, workdir: Path, strict: bool = False) -> int:
 
         all_metrics["tables"][name] = table_metrics
 
+    # ---- Step B2: 跨表主键对齐（仅在配置 cross_table 时执行）
+    cross_res = _cross_table_align(out, cfg, fields, list(all_metrics["tables"].keys()))
+    if cross_res:
+        all_metrics["cross_table"] = cross_res
+
     # ---- Step C: 汇总与公共产出物
     summary = {
         "rows_in": sum(t["rows_in"] for t in all_metrics["tables"].values()),
@@ -992,6 +1163,10 @@ def run(cfg: dict, workdir: Path, strict: bool = False) -> int:
         "outliers_flagged": sum(t["outliers_total"] for t in all_metrics["tables"].values()),
         "duplicates_dropped": sum(t["duplicates"]["dropped_rows"] for t in all_metrics["tables"].values()),
         "conflicts": len(conflict_rows),
+        "text_repairs": sum(f.get("text_repairs", {}).get("encoding_repair", 0)
+                            + f.get("text_repairs", {}).get("whitespace_normalize", 0)
+                            for t in all_metrics["tables"].values() for f in t["fields"].values()),
+        "cross_table_conflicts": (cross_res or {}).get("conflicts_total", 0),
         "cell_changes": len(change_log),
     }
     all_metrics["summary"] = summary
@@ -1029,6 +1204,7 @@ def run(cfg: dict, workdir: Path, strict: bool = False) -> int:
 
     # 结果与证据
     _write_result_json(out, case_id, failures, uncertainties, summary, input_info, change_log, all_metrics)
+    _apply_output_contract(out, cfg.get("case_json"), base_dir)
     _write_evidence_manifest(out, case_id, input_info)
     _write_run_manifest(out, cfg, workorder, failures, seed, t0, warnings)
 
@@ -1037,6 +1213,231 @@ def run(cfg: dict, workdir: Path, strict: bool = False) -> int:
         return 4
     log("流水线完成。")
     return 0
+
+
+# ============================================================ v3: 逐表字段覆盖合并 / 跨表主键对齐
+
+def _merged_fields_for_table(fields: dict, cfg: dict, tname: str) -> dict:
+    """全局 fields + CONFIG['table_fields'][tname] 覆盖合并（convert_to/outliers/missing_types 深合并）。"""
+    merged = {fn: (dict(fc) if isinstance(fc, dict) else fc) for fn, fc in fields.items()}
+    ov = ((cfg.get("table_fields") or {}).get(tname, {}) or {})
+    if isinstance(ov, dict):
+        for fn, o in ov.items():
+            if fn in merged and isinstance(merged[fn], dict) and isinstance(o, dict):
+                m = dict(merged[fn])
+                for k, v in o.items():
+                    if k in ("convert_to", "outliers", "missing_types") and isinstance(v, dict) \
+                            and isinstance(m.get(k), dict):
+                        m[k] = {**m[k], **v}
+                    else:
+                        m[k] = v
+                merged[fn] = m
+            elif isinstance(o, dict):
+                merged[fn] = dict(o)
+    return merged
+
+
+def _cross_table_value(row, fname, fc, canon_units):
+    """从清洗表行中取出用于跨表比较的规范值（数值统一到 canonical unit；日期优先 ISO）。"""
+    kind = fc.get("kind", "text")
+    if kind == "number":
+        target = canon_units.get(fname)
+        target = canonical_unit(target) if target else None
+        unit_here = canonical_unit(fc.get("unit", ""))
+        base_col = None
+        for cand in (f"{fname}__clean", f"{fname}__num"):
+            if cand in row.index:
+                base_col = cand
+                break
+        if base_col is None:
+            return "", None
+        raw = row.get(base_col, "")
+        if raw is None or str(raw) == "":
+            return "", None
+        if target and unit_here and unit_here != target:
+            conv_col = f"{fname}__{target}"
+            if conv_col in row.index and str(row.get(conv_col, "")) != "":
+                return str(row.get(conv_col)), None
+            factor = unit_conversion_factor(unit_here, target)
+            if factor is not None:
+                try:
+                    return fmt_dec(Decimal(str(raw)) * factor), None
+                except Exception:
+                    return str(raw), {"field": fname, "from_unit": unit_here, "to_unit": target,
+                                      "method": "convert_failed"}
+            return str(raw), {"field": fname, "from_unit": unit_here, "to_unit": target,
+                              "method": "unsupported_factor", "note": "单位未统一，按原值比较"}
+        return str(raw), None
+    if kind == "date":
+        iso_col = f"{fname}__iso"
+        if iso_col in row.index and str(row.get(iso_col, "")) != "":
+            return str(row.get(iso_col)), None
+        return str(row.get(fname, "")), None
+    return str(row.get(fname, "")), None
+
+
+def _cross_table_align(out: Path, cfg: dict, fields: dict, table_names: list):
+    """跨表主键对齐与一致性核对：输出 cross_table_report.json / cross_table_conflicts.csv / merged_master.csv。"""
+    ccfg = cfg.get("cross_table")
+    if not isinstance(ccfg, dict) or not ccfg or ccfg.get("enabled") is False:
+        return None
+    keys = ccfg.get("keys") or []
+    if not keys or len(table_names) < 2:
+        return None
+    import pandas as pd
+
+    remove_chars = ccfg.get("remove_chars", [" ", "-", "_"])
+    key_flags = ccfg.get("key_norm", ["strip", "casefold", "fullwidth", "units"])
+    canon_units = dict(ccfg.get("canonical_units") or {})
+    field_map = ccfg.get("field_map") or {}
+
+    frames, headers, key_maps, table_info = {}, {}, {}, {}
+    for tname in table_names:
+        fpath = out / f"cleaned_{tname}.csv"
+        if not fpath.exists():
+            continue
+        df = pd.read_csv(fpath, dtype=str, keep_default_na=False)
+        frames[tname] = df
+        headers[tname] = set(df.columns)
+        tmap = field_map.get(tname) or {}
+        key_cols = [tmap.get(k, k) for k in keys]
+        if any(c not in df.columns for c in key_cols):
+            table_info[tname] = {"rows": len(df), "keys_found": False}
+            key_maps[tname] = {}
+            continue
+        kmap = {}
+        empty_key_rows = 0
+        for idx, row in df.iterrows():
+            nk = "|".join(normalize_key(row[c], key_flags, remove_chars) for c in key_cols)
+            if not nk.replace("|", "").strip():
+                empty_key_rows += 1
+                continue
+            ent = kmap.setdefault(nk, {"rows": 0, "values": {}, "row_ref": f"{tname}#row{idx + 2}"})
+            ent["rows"] += 1
+        key_maps[tname] = kmap
+        table_info[tname] = {"rows": len(df), "keys_unique": len(kmap), "rows_with_empty_key": empty_key_rows,
+                             "keys_found": True}
+
+    compare_fields = ccfg.get("compare_fields")
+    all_cfg_fields = set(fields)
+    for t in table_names:
+        all_cfg_fields |= set(_merged_fields_for_table(fields, cfg, t))
+    if compare_fields is None:
+        compare_fields = []
+        for fname in sorted(all_cfg_fields):
+            if fname in keys:
+                continue
+            if sum(1 for t in table_names if fname in headers.get(t, set())) >= 2:
+                compare_fields.append(fname)
+
+    unit_notes, seen_notes = [], set()
+    for tname in table_names:
+        if tname not in frames:
+            continue
+        df, kmap = frames[tname], key_maps.get(tname, {})
+        if not kmap:
+            continue
+        tmap = field_map.get(tname) or {}
+        key_cols = [tmap.get(k, k) for k in keys]
+        tfields = _merged_fields_for_table(fields, cfg, tname)
+        for idx, row in df.iterrows():
+            nk = "|".join(normalize_key(row[c], key_flags, remove_chars) for c in key_cols)
+            ent = kmap.get(nk)
+            # 只对每组首行填值（近似重复已在单表内去重，正常应唯一）
+            if ent is None or ent["values"]:
+                continue
+            vals = {}
+            for fname in compare_fields:
+                if fname not in df.columns:
+                    continue
+                fc = tfields.get(fname, {})
+                val, note = _cross_table_value(row, fname, fc, canon_units)
+                vals[fname] = val
+                if note:
+                    sig = (note.get("field"), note.get("from_unit"), note.get("to_unit"), note.get("method"))
+                    if sig not in seen_notes:
+                        seen_notes.add(sig)
+                        unit_notes.append(note)
+            ent["values"] = vals
+
+    all_keys = sorted(set().union(*[set(m.keys()) for m in key_maps.values()])) if key_maps else []
+    presence = {k: [t for t in table_names if k in key_maps.get(t, {})] for k in all_keys}
+    comparisons = {f: {"match": 0, "mismatch": 0, "partial_missing": 0} for f in compare_fields}
+    conflict_rows, merged_rows, merged_cols = [], [], []
+    per_table_fields = [(t, f) for t in table_names for f in compare_fields if f in headers.get(t, set())]
+
+    for k in all_keys:
+        present = presence[k]
+        row_out = {"key": k, "present_in": ";".join(present), "n_tables": len(present)}
+        for fname in compare_fields:
+            vals = {}
+            for t in present:
+                v = key_maps.get(t, {}).get(k, {}).get("values", {}).get(fname, "")
+                if v is not None and str(v) != "":
+                    vals[t] = str(v)
+            distinct = sorted(set(vals.values()))
+            if len(present) < 2:
+                status = "single_table"
+            elif len(distinct) == 0:
+                status = "no_value"
+            elif len(distinct) == 1:
+                if len(vals) < len(present):
+                    status = "partial_missing"
+                    comparisons[fname]["partial_missing"] += 1
+                else:
+                    status = "match"
+                    comparisons[fname]["match"] += 1
+            else:
+                status = "mismatch"
+                comparisons[fname]["mismatch"] += 1
+                conflict_rows.append({
+                    "key": k, "field": fname,
+                    "values_json": json.dumps({t: key_maps[t][k]["values"].get(fname, "") for t in present},
+                                              ensure_ascii=False, sort_keys=True),
+                    "distinct_values_json": json.dumps(distinct, ensure_ascii=False),
+                    "table_rows_json": json.dumps({t: key_maps[t][k]["row_ref"] for t in present},
+                                                  ensure_ascii=False, sort_keys=True),
+                    "status": "mismatch", "needs_review": "yes",
+                    "basis": ccfg.get("basis", "cross_table alignment"),
+                })
+            row_out[f"{fname}__canonical"] = ("|".join(distinct) if distinct else "")
+            row_out[f"{fname}__status"] = status
+            for t in table_names:
+                if (t, fname) in per_table_fields:
+                    row_out[f"{t}.{fname}"] = key_maps.get(t, {}).get(k, {}).get("values", {}).get(fname, "")
+        merged_rows.append(row_out)
+
+    merged_cols = ["key", "present_in", "n_tables"]
+    for fname in compare_fields:
+        merged_cols += [f"{fname}__canonical", f"{fname}__status"]
+    merged_cols += [f"{t}.{fname}" for t, fname in per_table_fields]
+
+    report = {
+        "skill_version": SKILL_VERSION,
+        "enabled": True,
+        "keys": keys,
+        "key_norm": key_flags,
+        "remove_chars": remove_chars,
+        "tables": table_info,
+        "keys_total_unique": len(all_keys),
+        "keys_in_multiple_tables": sum(1 for k in all_keys if len(presence[k]) >= 2),
+        "keys_single_table": sum(1 for k in all_keys if len(presence[k]) == 1),
+        "fields_compared": compare_fields,
+        "canonical_units": {f: canonical_unit(u) for f, u in canon_units.items()},
+        "comparisons": comparisons,
+        "conflicts_total": len(conflict_rows),
+        "merged_rows": len(merged_rows),
+        "unit_harmonization": unit_notes,
+        "basis": ccfg.get("basis", ""),
+    }
+    (out / "cross_table_report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+    _write_csv(out / "cross_table_conflicts.csv",
+               ["key", "field", "values_json", "distinct_values_json", "table_rows_json", "status", "needs_review", "basis"],
+               conflict_rows)
+    _write_csv(out / "merged_master.csv", merged_cols, merged_rows)
+    log(f"跨表对齐: keys={len(all_keys)} multi={report['keys_in_multiple_tables']} conflicts={len(conflict_rows)}")
+    return report
 
 
 # ============================================================ 指标清单 / 报告
@@ -1093,6 +1494,8 @@ def _build_report(metrics, fields, failures, warnings, uncertainties) -> str:
     L.append(f"- 异常标记: {s['outliers_flagged']}")
     L.append(f"- 去重移除行: {s['duplicates_dropped']}")
     L.append(f"- 组内冲突字段数: {s['conflicts']}")
+    L.append(f"- 文本/编码修复单元格: {s.get('text_repairs', 0)}")
+    L.append(f"- 跨表冲突字段数: {s.get('cross_table_conflicts', 0)}")
     L.append(f"- 单元格改动记录数: {s['cell_changes']}\n")
     for tname, t in metrics["tables"].items():
         L.append(f"## 表 {tname}\n")
@@ -1126,6 +1529,19 @@ def _build_report(metrics, fields, failures, warnings, uncertainties) -> str:
                 L.append(f"- {ch['file']}: {ch['title']}（类型 {ch['type']}，数据来自 cleaned_{tname}.csv，行数 {ch['rows']}）")
         else:
             L.append("- 本案例未配置图表。")
+        L.append("")
+    ct = metrics.get("cross_table")
+    if ct:
+        L.append("## 跨表主键对齐\n")
+        L.append(f"- 对齐键: {', '.join(ct.get('keys', []))}")
+        L.append(f"- 唯一键总数: {ct.get('keys_total_unique')}；多表出现键: {ct.get('keys_in_multiple_tables')}；"
+                 f"仅单表出现键: {ct.get('keys_single_table')}；合并主表行数: {ct.get('merged_rows')}")
+        L.append(f"- 跨表冲突: {ct.get('conflicts_total')}（明细见 cross_table_conflicts.csv，合并表见 merged_master.csv）")
+        for fname, c in (ct.get("comparisons") or {}).items():
+            L.append(f"- 字段 {fname}: match={c.get('match', 0)} mismatch={c.get('mismatch', 0)} "
+                     f"partial_missing={c.get('partial_missing', 0)}")
+        if ct.get("unit_harmonization"):
+            L.append(f"- 单位统一记录: {json.dumps(ct['unit_harmonization'], ensure_ascii=False)}")
         L.append("")
     L.append("## 失败、警告与不确定性\n")
     if failures:
@@ -1318,6 +1734,183 @@ def _make_charts(df, charts_cfg, charts_dir: Path, name: str):
     return infos
 
 
+# ============================================================ v3: output_contract 自动读取/填充
+
+def _contract_keys(contract) -> list:
+    if isinstance(contract, dict):
+        return [str(k) for k in contract.keys()]
+    if isinstance(contract, list):
+        keys = []
+        for item in contract:
+            if isinstance(item, str):
+                keys.append(item)
+            elif isinstance(item, dict):
+                for k in ("name", "field", "key", "id"):
+                    if isinstance(item.get(k), str):
+                        keys.append(item[k])
+                        break
+        return keys
+    return []
+
+
+def _contract_hint(contract, key) -> str:
+    if isinstance(contract, dict):
+        v = contract.get(key)
+        if isinstance(v, str):
+            return v
+        if isinstance(v, dict):
+            return " ".join(str(x) for x in v.values() if isinstance(x, str))
+    return ""
+
+
+def _guess_contract_value(key, hint, out, result, skill_version):
+    """按字段名+契约描述关键词，把已产出的结果映射到 output_contract 字段。"""
+    kl = f"{key} {hint}".lower()
+
+    def has(*ws):
+        return any(w in kl for w in ws)
+
+    arts = result.get("artifacts", {})
+    summary = result.get("summary", {})
+    cleaned = arts.get("cleaned_table", [])
+    if key in result:
+        return result[key]
+    if key in summary:
+        return summary[key]
+    if has("case_id", "case id", "案例编号"):
+        return result.get("case_id")
+    if has("status", "状态") and not has("report", "报告"):
+        return result.get("status")
+    if has("cleaned_table", "cleaned table", "clean_table", "cleaned csv", "清洗表", "清洗后表"):
+        if has("list", "files", "paths", "tables", "列表") or len(cleaned) != 1:
+            return cleaned
+        return cleaned[0] if cleaned else None
+    if has("cross_table", "cross table", "跨表"):
+        if has("conflict", "冲突"):
+            return "cross_table_conflicts.csv"
+        if has("merged", "合并", "master"):
+            return "merged_master.csv"
+        return "cross_table_report.json"
+    if has("quality_report", "quality report", "质量报告"):
+        return "quality_report.md"
+    if has("quality_issues", "quality issues", "质量问题"):
+        return "quality_issues.csv"
+    if has("reconciliation", "对账"):
+        return "report_reconciliation.json"
+    if has("evidence_manifest", "evidence manifest", "证据清单"):
+        return "evidence_manifest.json"
+    if has("run_manifest", "run manifest"):
+        return "run_manifest.json"
+    if has("report_metrics", "report metrics", "指标"):
+        if has("file", "path", "json"):
+            return "report_metrics.json"
+        return summary
+    if has("change_log", "change log", "change record", "变更", "修改记录"):
+        return "change_log.csv"
+    if has("outlier", "异常值"):
+        return "outliers.csv"
+    if has("conflict", "冲突"):
+        return "conflicts.csv"
+    if has("dropped", "剔除记录", "删除记录"):
+        return "dropped.csv"
+    if has("rules", "规则表"):
+        return "rules.csv"
+    if has("chart", "figure", "图表"):
+        return arts.get("charts", [])
+    if has("sources", "input files", "输入文件", "来源文件") and has("list", "files", "列表"):
+        return result.get("sources")
+    if has("uncertaint", "不确定性"):
+        return result.get("uncertainty")
+    if has("failure", "error", "失败", "错误"):
+        return result.get("failures")
+    if has("artifact", "artifacts", "output files", "产物"):
+        return arts
+    if has("report", "报告"):
+        return "quality_report.md"
+    if has("metric", "summary", "统计", "汇总"):
+        for k, v in summary.items():
+            if k.lower() in kl:
+                return v
+        return summary
+    if has("skill_version", "version", "版本"):
+        return skill_version
+    for k, v in summary.items():
+        if k.lower() in key.lower():
+            return v
+    return None
+
+
+def _apply_output_contract(out: Path, case_json_path, case_dir=None):
+    """读取 case.json 的 output_contract，逐字段核对并在缺失时按语义映射自动填充 result.json。"""
+    if not case_json_path:
+        return None
+    p = Path(case_json_path)
+    if not p.is_absolute() and case_dir is not None:
+        p = Path(case_dir) / p
+    result_path = out / "result.json"
+    if not result_path.exists():
+        return None
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    if not p.exists():
+        check = {"source": str(p), "found": False, "required": [], "present": [],
+                 "auto_filled": [], "unresolved": [], "note": "case.json 不存在，未核对 output_contract"}
+        (out / "output_contract_check.json").write_text(
+            json.dumps(check, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+        return check
+    try:
+        cj = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        check = {"source": str(p), "found": True, "required": [], "present": [], "auto_filled": [],
+                 "unresolved": [], "note": f"case.json 解析失败: {exc}"}
+        (out / "output_contract_check.json").write_text(
+            json.dumps(check, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+        return check
+    if result.get("case_id") in (None, "", "unknown") and cj.get("case_id"):
+        result["case_id"] = cj["case_id"]
+    contract = cj.get("output_contract")
+    if contract is None:
+        for k, v in cj.items():
+            if "contract" in str(k).lower() and isinstance(v, (dict, list)):
+                contract = v
+                break
+    keys = _contract_keys(contract) if contract is not None else []
+    template = {}
+    if case_dir is not None:
+        for cand in (Path(case_dir) / "result.json", Path(case_dir) / "templates" / "result.json"):
+            if cand.exists():
+                try:
+                    template = json.loads(cand.read_text(encoding="utf-8"))
+                    break
+                except Exception:
+                    pass
+    present, auto_filled, unresolved = [], [], []
+    for k in keys:
+        if k in result:
+            present.append(k)
+            continue
+        guess = _guess_contract_value(k, _contract_hint(contract, k), out, result, SKILL_VERSION)
+        if guess is not None:
+            result[k] = guess
+            auto_filled.append(k)
+        elif k in template:
+            result[k] = template[k]
+            auto_filled.append(k)
+        else:
+            result[k] = None
+            unresolved.append(k)
+    check = {"source": str(p), "found": True, "required": keys, "present": present,
+             "auto_filled": auto_filled, "unresolved": unresolved}
+    if contract is None:
+        check["note"] = "case.json 中未发现 output_contract 字段"
+    result["output_contract"] = check
+    result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+    (out / "output_contract_check.json").write_text(
+        json.dumps(check, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+    log(f"output_contract: required={len(keys)} present={len(present)} "
+        f"auto_filled={len(auto_filled)} unresolved={len(unresolved)}")
+    return check
+
+
 # ============================================================ 写出工具
 
 def _write_csv(path: Path, header, rows):
@@ -1358,6 +1951,20 @@ def _write_result_json(out: Path, case_id, failures, uncertainties, summary, inp
         "change_records": {"count": len(change_log), "detail_file": "change_log.csv"},
         "failures": failures,
     }
+    if (out / "cross_table_report.json").exists():
+        result["artifacts"]["cross_table"] = {
+            "report": "cross_table_report.json",
+            "conflicts": "cross_table_conflicts.csv",
+            "merged_master": "merged_master.csv",
+        }
+    if "cross_table" in metrics:
+        ct = metrics["cross_table"]
+        result["cross_table"] = {
+            "keys_total_unique": ct.get("keys_total_unique"),
+            "keys_in_multiple_tables": ct.get("keys_in_multiple_tables"),
+            "conflicts_total": ct.get("conflicts_total"),
+            "report": "cross_table_report.json",
+        }
     (out / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True),
                                      encoding="utf-8")
 
@@ -1475,12 +2082,57 @@ def _write_empty_outputs(out: Path, case_id, failures, warnings):
 # ============================================================ CLI
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="配置驱动的科研数据清洗流水线 (Skill v2.0)")
-    ap.add_argument("config", help="定义 CONFIG 的 .py 文件")
-    ap.add_argument("--workdir", default=None, help="工作目录（默认 config 所在目录）")
+    ap = argparse.ArgumentParser(description="配置驱动的科研数据清洗流水线 (Skill v3.0)")
+    ap.add_argument("config", nargs="?", help="定义 CONFIG 的 .py 文件")
+    ap.add_argument("--auto", metavar="CASE_DIR", default=None,
+                    help="一键模式：扫描 case 目录（case.json/字典/工单/数据表），自动推断配置并运行")
+    ap.add_argument("--workdir", default=None, help="工作目录（默认 config 所在目录；--auto 时默认 CASE_DIR/_auto_work）")
+    ap.add_argument("--out", default=None, help="最终输出目录（默认 <workdir>/out）")
     ap.add_argument("--strict", action="store_true", help="对账不一致时返回退出码 4")
     args = ap.parse_args(argv)
 
+    if args.auto:
+        case_dir = Path(args.auto).resolve()
+        if not case_dir.is_dir():
+            log(f"CASE_DIR 不存在: {case_dir}")
+            return 2
+        workdir = Path(args.workdir).resolve() if args.workdir else case_dir / "_auto_work"
+        workdir.mkdir(parents=True, exist_ok=True)
+        try:
+            import pandas  # noqa: F401
+        except Exception:
+            log("pandas 不可用，回退到 minimal_run.py（纯标准库，仅 CSV/TSV）")
+            import subprocess
+            cmd = [sys.executable, str(Path(__file__).with_name("minimal_run.py")),
+                   "--auto", str(case_dir), "--workdir", str(workdir)]
+            if args.out:
+                cmd += ["--out", args.out]
+            if args.strict:
+                cmd += ["--strict"]
+            return subprocess.call(cmd)
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import suggest_config
+        try:
+            cfg = suggest_config.suggest_from_case_dir(case_dir)
+            if not cfg.get("inputs"):
+                raise ValueError("未在 case 目录发现可用数据表")
+            cfg["_base_dir"] = str(case_dir)
+            cfg_path = workdir / "auto_config.json"
+            cfg_path.write_text(
+                json.dumps({k: v for k, v in cfg.items() if k != "_base_dir"},
+                           ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+            log(f"--auto 配置已生成: {cfg_path}")
+        except Exception as exc:
+            log(f"--auto 配置推断失败: {exc}")
+            return 3
+        try:
+            return run(cfg, workdir, strict=args.strict, out_dir=args.out)
+        except Exception:
+            log("未捕获异常:\n" + traceback.format_exc())
+            return 1
+
+    if not args.config:
+        ap.error("需要提供 config 文件，或使用 --auto CASE_DIR")
     config_path = Path(args.config).resolve()
     workdir = Path(args.workdir).resolve() if args.workdir else config_path.parent
     workdir.mkdir(parents=True, exist_ok=True)
@@ -1498,7 +2150,7 @@ def main(argv=None):
         return 3
 
     try:
-        return run(cfg, workdir, strict=args.strict)
+        return run(cfg, workdir, strict=args.strict, out_dir=args.out)
     except Exception:
         log("未捕获异常:\n" + traceback.format_exc())
         return 1

@@ -1,7 +1,9 @@
-# 测试环境（Python 3.12.14, Windows 11 / 可移植到 Linux）
+# 测试环境（Python 3.12.14, Windows 11 / Linux 均可）
 # 若运行环境已预装其它版本可直接使用；run_manifest.json 会记录实际版本。
-# 核心流水线（必需）：
+# 完整流水线（CSV/TSV/XLSX/SQLite + 图表）：
 pandas==3.1.2
 numpy==2.5.3
 # 可选：图表（缺失时流水线跳过图表并记录，不影响其余产物）：
 matplotlib==3.11.2
+# 说明：无 pandas 时 `run_cleaning.py --auto` 自动回退 `scripts/minimal_run.py`
+# （纯标准库，支持 CSV/TSV/SQLite 核心清洗与跨表对齐；不含图表与 XLSX）。

@@ -1,0 +1,12 @@
+table,field,issue_type,count,rate_pct,action,basis
+synthetic_dirty,sample_id,missing_total,0,0.00,标注缺失类型，不填补,示例字典 §2: 样品编号，主键
+synthetic_dirty,conc_mgL,missing_total,3,42.86,标注缺失类型，不填补,示例字典 §3: 浓度，物理范围 0-100 mg/L；示例工单 §3 要求换算为 μg/mL
+synthetic_dirty,conc_mgL,missing:低于检出限,1,42.86,missing_mark,示例字典 §3: 浓度，物理范围 0-100 mg/L；示例工单 §3 要求换算为 μg/mL
+synthetic_dirty,conc_mgL,missing:录入缺失,2,42.86,missing_mark,示例字典 §3: 浓度，物理范围 0-100 mg/L；示例工单 §3 要求换算为 μg/mL
+synthetic_dirty,conc_mgL,outlier_flagged,2,,outliers.csv 记录判据与决策,示例字典 §3: 浓度，物理范围 0-100 mg/L；示例工单 §3 要求换算为 μg/mL
+synthetic_dirty,conc_mgL,unit_converted,5,,mg/L->μg/mL factor=1 roundtrip_ok=True,示例字典 §3: 浓度，物理范围 0-100 mg/L；示例工单 §3 要求换算为 μg/mL
+synthetic_dirty,measured_date,missing_total,0,0.00,标注缺失类型，不填补,示例字典 §4: 采样日期
+synthetic_dirty,measured_date,date_normalized,8,,ISO 化；原值保留,示例字典 §4: 采样日期
+synthetic_dirty,note,missing_total,1,14.29,标注缺失类型，不填补,示例字典 §5: 备注
+synthetic_dirty,note,missing:录入缺失,1,14.29,missing_mark,示例字典 §5: 备注
+synthetic_dirty,*,duplicate_groups,1,,按主键规范化分组；保留规则见 rules.csv,

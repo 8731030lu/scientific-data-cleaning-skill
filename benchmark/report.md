@@ -12,7 +12,7 @@
 
 ## 对照结果
 
-| 指标 | 朴素基线 | Skill 流水线 (v2.0) |
+| 指标 | 朴素基线 | Skill 流水线 (v3.0) |
 |---|---|---|
 | 输出行数（期望 9） | 11 | 9 |
 | 缺失格正确标注/保持缺失（期望 3） | 0 | 3 |
@@ -21,6 +21,7 @@
 | 近似重复残留行 | 2 | 0 |
 | 异常值正确标记（期望 2） | 0 | 2 |
 | 单位换算正确行（期望 6） | 0 | 6 |
+| 乱码/空白修复单元格（期望 3） | 0 | 3 |
 | 报告数字与表一致 | False（报告 12 行 vs 表 11 行） | True（17 项重算核对） |
 | 重跑产物逐字节一致 | True | True（13 个数据产物） |
 
@@ -35,8 +36,10 @@
 - 缺失四类分型且不填补（`tests/test_pipeline.py` 对应用例）；`<LOD` 记检出限，替代须工单授权。
 - 近似主键去重（空白/连字符/全角/大小写）+ 组内冲突表 conflicts.csv；keep 规则显式。
 - 异常值：物理上下限 + Tukey IQR + MAD 修正 z；outliers.csv 记录判据/决策/理由；默认只 flag。
-- 单位换算 Decimal 精确计算并做反向换算验证（roundtrip_ok）；原值列保留可逆。
+- 单位换算 Decimal 精确计算并做反向换算验证（roundtrip_ok）；原值列保留可逆；配置里的 `mg l-1`/`ug/mL` 等写法先经单位别名归一化。
+- 单元格级乱码修复（cp1252/latin-1→UTF-8/GB18030，迭代处理双重编码）与零宽/NBSP 清理，改动逐条写入 change_log，原值保存在 `<field>__raw`。
 - 质量报告数字由脚本生成并与清洗表重算核对（report_reconciliation.json）；重跑确定。
+- 跨表主键对齐（cross_table_report.json / merged_master.csv / cross_table_conflicts.csv）与 output_contract 自动填充、纯标准库回退（minimal_run.py）见 `tests/test_v3.py`。
 
 ## 复现
 

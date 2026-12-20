@@ -1,10 +1,10 @@
 # 数据质量报告 — <case_id>（模板）
 
-> Skill 版本: 2.0.0。本报告全部数字由清洗脚本从清洗表计算生成，未手写；
+> Skill 版本: 3.0.0。本报告全部数字由清洗脚本从清洗表计算生成，未手写；
 > 报告内嵌 `<<<REPORT_METRICS_JSON>>>` 机器可读指标块，由 reconcile 重读清洗表重算核对。
 
 ## 1. 总览
-- 输入行数 / 输出行数 / 缺失单元格 / 解析失败 / 异常标记 / 去重移除行 / 冲突字段数 / 单元格改动数
+- 输入行数 / 输出行数 / 缺失单元格 / 解析失败 / 异常标记 / 去重移除行 / 冲突字段数 / 文本修复单元格 / 跨表冲突字段数 / 单元格改动数
 
 ## 2. 表 <表名>：字段级问题清单
 | 字段 | 缺失条数 | 缺失率% | 缺失类型分布 | 解析失败 | 异常标记 | 换算 | 处理动作 |
@@ -29,8 +29,12 @@
 ## 7. 图表
 - 每张图：文件、类型、数据来源、行数、选择理由
 
-## 8. 失败、警告与不确定性
-- failures / config warnings / uncertainty（unit_uncertain、outlier_decision_downgraded、encoding_uncertain 等）
+## 8. 跨表主键对齐（当配置 cross_table 时）
+- 对齐键、唯一键数、多表出现/单表出现键数、字段级 match/mismatch/partial_missing、单位统一记录
+- 冲突明细 cross_table_conflicts.csv、合并主表 merged_master.csv
 
-## 9. 报告-表格一致性自检
+## 9. 失败、警告与不确定性
+- failures / config warnings / uncertainty（unit_uncertain、outlier_decision_downgraded、encoding_uncertain、output_contract.unresolved 等）
+
+## 10. 报告-表格一致性自检
 - report_reconciliation.json：all_match=true、n_checks、n_mismatch=0

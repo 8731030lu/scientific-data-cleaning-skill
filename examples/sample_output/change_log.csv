@@ -1,0 +1,19 @@
+row_id,table,field,raw_value,new_value,action,rule_id,basis
+synthetic_dirty#s-01#2,synthetic_dirty,sample_id,s-01 ,s-01,whitespace_normalize,ws-sample_id,零宽字符/NBSP/首尾空白清理
+synthetic_dirty#S-02#3,synthetic_dirty,conc_mgL,-999,,missing_mark,miss-conc_mgL,示例字典 §3: 浓度，物理范围 0-100 mg/L；示例工单 §3 要求换算为 μg/mL
+synthetic_dirty#S-04#5,synthetic_dirty,conc_mgL,<LOD,,missing_mark,miss-conc_mgL,示例字典 §3: 浓度，物理范围 0-100 mg/L；示例工单 §3 要求换算为 μg/mL
+synthetic_dirty#S-07#8,synthetic_dirty,conc_mgL,ＮＡ,,missing_mark,miss-conc_mgL,示例字典 §3: 浓度，物理范围 0-100 mg/L；示例工单 §3 要求换算为 μg/mL
+synthetic_dirty#S-01#1,synthetic_dirty,conc_mgL,12.5 mg/L,12.5 μg/mL,unit_convert,conv-conc_mgL,示例字典 §3: 浓度，物理范围 0-100 mg/L；示例工单 §3 要求换算为 μg/mL; factor=1
+synthetic_dirty#s-01#2,synthetic_dirty,conc_mgL,12.500 mg/L,12.5 μg/mL,unit_convert,conv-conc_mgL,示例字典 §3: 浓度，物理范围 0-100 mg/L；示例工单 §3 要求换算为 μg/mL; factor=1
+synthetic_dirty#S-03#4,synthetic_dirty,conc_mgL,0 mg/L,0 μg/mL,unit_convert,conv-conc_mgL,示例字典 §3: 浓度，物理范围 0-100 mg/L；示例工单 §3 要求换算为 μg/mL; factor=1
+synthetic_dirty#S-05#6,synthetic_dirty,conc_mgL,1.2e3 mg/L,1200 μg/mL,unit_convert,conv-conc_mgL,示例字典 §3: 浓度，物理范围 0-100 mg/L；示例工单 §3 要求换算为 μg/mL; factor=1
+synthetic_dirty#S-06#7,synthetic_dirty,conc_mgL,150 mg/L,150 μg/mL,unit_convert,conv-conc_mgL,示例字典 §3: 浓度，物理范围 0-100 mg/L；示例工单 §3 要求换算为 μg/mL; factor=1
+synthetic_dirty#S-01#1,synthetic_dirty,measured_date,2023-01-05,2023-01-05T00:00:00,date_normalize,date-measured_date,示例字典 §4: 采样日期
+synthetic_dirty#s-01#2,synthetic_dirty,measured_date,2023-01-05,2023-01-05T00:00:00,date_normalize,date-measured_date,示例字典 §4: 采样日期
+synthetic_dirty#S-02#3,synthetic_dirty,measured_date,2023/1/6,2023-01-06T00:00:00,date_normalize,date-measured_date,示例字典 §4: 采样日期
+synthetic_dirty#S-03#4,synthetic_dirty,measured_date,2023-01-07,2023-01-07T00:00:00,date_normalize,date-measured_date,示例字典 §4: 采样日期
+synthetic_dirty#S-04#5,synthetic_dirty,measured_date,2023-01-08,2023-01-08T00:00:00,date_normalize,date-measured_date,示例字典 §4: 采样日期
+synthetic_dirty#S-05#6,synthetic_dirty,measured_date,2023-01-09,2023-01-09T00:00:00,date_normalize,date-measured_date,示例字典 §4: 采样日期
+synthetic_dirty#S-06#7,synthetic_dirty,measured_date,2023-01-10,2023-01-10T00:00:00,date_normalize,date-measured_date,示例字典 §4: 采样日期
+synthetic_dirty#S-07#8,synthetic_dirty,measured_date,2023-01-11,2023-01-11T00:00:00,date_normalize,date-measured_date,示例字典 §4: 采样日期
+synthetic_dirty#S-01#1,synthetic_dirty,__dedupe__,group=s01,keep,dedupe_keep,dedupe,示例字典 §2: 样品编号唯一；示例工单 §4 近似重复处理（keep=first 保留先出现的规范记录）

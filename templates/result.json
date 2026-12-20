@@ -1,6 +1,6 @@
 {
   "case_id": "<取自 /input/case.json 的 case_id，必须原样填写>",
-  "skill_version": "2.0.0",
+  "skill_version": "3.0.0",
   "status": "success | partial | failed（按实际运行填写）",
   "summary": {
     "rows_in": 0,
@@ -10,6 +10,8 @@
     "outliers_flagged": 0,
     "duplicates_dropped": 0,
     "conflicts": 0,
+    "text_repairs": 0,
+    "cross_table_conflicts": 0,
     "cell_changes": 0
   },
   "artifacts": {
@@ -27,11 +29,22 @@
     "run_manifest": "run_manifest.json",
     "run_log": "run_log.txt",
     "charts": [],
-    "scripts": ["scripts/run_cleaning.py"]
+    "scripts": ["scripts/run_cleaning.py", "scripts/units.py"],
+    "cross_table": {
+      "report": "cross_table_report.json",
+      "conflicts": "cross_table_conflicts.csv",
+      "merged_master": "merged_master.csv"
+    }
   },
-  "<output_contract 字段逐一放这里>": {
-    "提示": "case.json 里 output_contract 声明的每个字段都必须出现在 result.json 顶层，键名一字不差；此处仅为占位示例，提交前删除"
+  "output_contract": {
+    "source": "/input/case.json",
+    "found": true,
+    "required": ["<output_contract 字段名>"],
+    "present": [],
+    "auto_filled": [],
+    "unresolved": []
   },
+  "<output_contract 字段逐一放这里>": "键名一字不差；无法确定的填 null 并记入 output_contract.unresolved，不臆造",
   "sources": [
     {"name": "<材料文件名>", "sha256": "<快照哈希>", "bytes": 0}
   ],
