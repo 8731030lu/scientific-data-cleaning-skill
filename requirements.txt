@@ -1,4 +1,6 @@
 # 测试环境（Python 3.12.14, Windows 11 / Linux 均可）
+# 完整流水线固定依赖（pandas 3.1.2 / numpy 2.5.3 / matplotlib 3.11.2）需 Python 3.12+；
+# 代码语法同时兼容 3.10+（AST 静态检查），无 pandas 时 --auto 回退 minimal_run.py 纯标准库。
 # 若运行环境已预装其它版本可直接使用；run_manifest.json 会记录实际版本。
 # 完整流水线（CSV/TSV/XLSX/SQLite + 图表）：
 pandas==3.1.2

@@ -37,7 +37,7 @@ python -m unittest discover -s tests
 python benchmark/run_benchmark.py
 ```
 
-依赖：Python 3.9+、pandas（XLSX 需 openpyxl）；图表需 matplotlib（缺失时跳过并记录）。无 pandas 时 `--auto` 自动回退 `minimal_run.py`。版本记录见 `requirements.txt` 与运行时 `run_manifest.json`。
+依赖：Python 3.10+ 语法兼容；完整固定依赖栈（pandas 3.1.2/numpy 2.5.3/matplotlib 3.11.2）需 Python 3.12+（XLSX 需 openpyxl）；图表需 matplotlib（缺失时跳过并记录）。无 pandas 时 `--auto` 自动回退 `minimal_run.py`（纯标准库）。版本记录见 `requirements.txt` 与运行时 `run_manifest.json`。
 
 ## 设计要点（核心十条）
 

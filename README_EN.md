@@ -29,7 +29,7 @@ python -m unittest discover -s tests
 python benchmark/run_benchmark.py
 ```
 
-Dependencies: Python 3.9+, pandas (openpyxl for XLSX), matplotlib optional for charts. Without pandas, `--auto` falls back to the stdlib pipeline.
+Dependencies: syntax-compatible with Python 3.10+; the full pinned dependency stack (pandas 3.1.2/numpy 2.5.3/matplotlib 3.11.2) requires Python 3.12+ (openpyxl for XLSX; matplotlib optional for charts, skipped and logged if missing). Without pandas, `--auto` falls back to the stdlib pipeline.
 
 ## Repository layout
 

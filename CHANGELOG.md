@@ -7,6 +7,7 @@
 - **多 sheet XLSX**：`suggest_fields` 自动模式读取工作簿全部非空 sheet，逐 sheet 建表（单 sheet 保持原文件名 stem；多 sheet 用 sheet 名安全化命名），`read_table` 支持按 sheet 名读取并记录；`requirements.txt` 增加 `openpyxl>=3.1`。
 - **单位量纲扩展与消歧**：`units.py` 增加摩尔浓度、质量、体积、长度、质量分数（%↔ppm↔ppb↔mg/kg）量纲内倍率，跨量纲返回 None 拒绝换算；修复 `mm`（毫米）与 `mM`（毫摩尔）大小写归一冲突；支持 `mL min-1` 等写法；结果文本单位归一正则扩展至摩尔浓度。
 - **测试**：新增工单输出别名与列视图（含标准库回退）、多 sheet XLSX 自动建表两项端到端测试，并在单位测试中扩展量纲与消歧断言；总测试 40 项；金标准、示例输出与 benchmark 同步重生成。
+- **跨平台测试可移植性**：黄金哈希回归先做 CRLF→LF 归一（`sha256_lf`）并重生成 `expected_hashes.json`，使 Windows 与 Linux 运行结果可比；CI 模板矩阵调整为 Ubuntu Python 3.12/3.13，与固定依赖 Requires-Python 对齐。
 - **提交策略**：本版仅本地验证与 dry-run，不向 Playground 提交；平台最佳保持 v2/v3.0.1 的 74 分。
 
 ## v3.0.1 — 2026-12-20（提交前彩排修复）
