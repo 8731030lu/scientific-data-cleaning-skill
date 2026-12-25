@@ -1,20 +1,21 @@
-# scientific-data-cleaning（科研数据清洗 Skill）v3.0.1
+# scientific-data-cleaning（科研数据清洗 Skill）v3.1.0
 
 Agentic Science Playground 题目「科研数据清洗与处理」（challenge-a0e888fa）的提交作品。
 公开仓库：https://github.com/8731030lu/scientific-data-cleaning-skill
 
 ## 目录
 
-- `SKILL.md` — 核心交付物：可被 Agent 加载的科研数据清洗协议 v3.0.1（编码/乱码修复、缺失分型、数值与单位别名/可逆换算、日期、近似去重与冲突、异常三判据与决策、跨表主键对齐、报告真对账、output_contract 自动核对、可复跑证据链）。
+- `SKILL.md` — 核心交付物：可被 Agent 加载的科研数据清洗协议 v3.1.0（编码/乱码修复、缺失分型、数值与单位别名/量纲换算、日期、近似去重与冲突、异常三判据与决策、跨表主键对齐、多 sheet XLSX 逐表读取、工单指定交付文件/列解析、报告真对账、output_contract 自动核对、可复跑证据链）。
 - `SUBMISSION.md` — 提交说明（好任务 / 好作品 / 好效果）。
 - `GITHUB_URL.txt` — 公开作品链接（第一行仓库，第二行作品主文件 `SKILL.md`）。
-- `scripts/run_cleaning.py` — 主流水线 v3（`--auto` 一键模式 / 人工 CONFIG；跨表、逐表覆盖、契约自动填充、真对账、证据清单）。
-- `scripts/units.py` — 单位别名归一化与质量浓度换算倍率（标准库）。
-- `scripts/suggest_config.py` — 按数据字典推断字段规则；`--case-dir` 自动扫描 case 目录生成完整 CONFIG。
+- `scripts/run_cleaning.py` — 主流水线 v3.1（`--auto` 一键模式 / 人工 CONFIG；跨表、逐表覆盖、契约自动填充、工单输出别名、真对账、证据清单）。
+- `scripts/units.py` — 单位别名归一化与多量纲换算倍率（标准库）。
+- `scripts/workorder_spec.py` — 工单指定交付文件名/列清单解析与别名生成（标准库）。
+- `scripts/suggest_config.py` — 按数据字典推断字段规则；`--case-dir` 自动扫描 case 目录生成完整 CONFIG（多 sheet XLSX 逐 sheet 建表）。
 - `scripts/minimal_run.py` — 纯标准库回退流水线（CSV/TSV/SQLite，无 pandas 环境使用）。
 - `scripts/verify_evidence.py` — 复验 `evidence_manifest.json` 证据链。
 - `benchmark/` — 合成故障集上「朴素基线 vs Skill」公平对照（`run_benchmark.py` → `report.md`，标注为合成对照，非官方评分）。
-- `tests/` — 38 项 unittest 与金标准回归（`tests/gold/`）。
+- `tests/` — 40 项 unittest 与金标准回归（`tests/gold/`）。
 - `reference/` — 缺失码、单位换算与别名、异常值规则、日期规则、编码/乱码修复规程、统计与图表规则。
 - `templates/` — 质量报告、result.json、不确定性登记表、数据字典模板。
 - `examples/` — 合成脏数据、合成字典、配置、调用说明与 `sample_output/`（格式参照，非正式案例答案）。
@@ -44,8 +45,8 @@ python benchmark/run_benchmark.py
 
 适用：结构化科研表格清洗（CSV/TSV/Excel/SQLite/PDF 表格转录）。不适用：原始实验数据再分析、统计建模与假设检验、总体参数推断、缺失填补（工单明确要求除外）。
 
-## 本地验证（v3.0.1，未在平台提交新 attempt）
+## 本地验证（v3.1.0，未在平台提交新 attempt；平台最佳仍为 v3.0.1 的 74 分）
 
-- `python -m unittest discover -s tests`：38 项全部通过（原 26 项 + v3 新增 12 项：乱码修复、单位别名、逐表覆盖、端到端修复、`--auto`+跨表+契约+确定性、无 case.json、标准库回退、三表混合单位、GBK/UTF-16 文件级编码、内嵌字典 + `required_outputs`/`id` 回退）。
+- `python -m unittest discover -s tests`：40 项全部通过（原 26 项 + v3 新增 14 项：乱码修复、单位别名/量纲、逐表覆盖、端到端修复、`--auto`+跨表+契约+确定性、无 case.json、标准库回退、三表混合单位、GBK/UTF-16 文件级编码、内嵌字典 + `required_outputs`/`id` 回退、工单输出别名与列视图、多 sheet XLSX 自动建表）。
 - `benchmark/report.md`（合成 12 行、7 类故障对照，数字由脚本运行时计算）：Skill 输出 9 行、缺失正确 3/3、重复移除 3/3、异常标记 2/2、换算正确 6/6、乱码/空白修复 3 格、报告一致 True、重跑一致 True；朴素基线分别为 11 行、0/3、1/3、0/2、0/6、0 格、False。合成对照不代表平台官方评分。
 - 合成多表案例（`tests/test_v3.py`）：table_a（mg/L）与 table_b（ng/mL）共 7 个唯一键、4 个跨表键；table_b 自动换算 ng/mL→mg/L（factor 0.001）；conc 字段 match 2 / mismatch 1（S-02 0.8 vs 0.9 写入冲突表）；`output_contract` 9 字段 present 2 + auto_filled 6 + unresolved 1（未知字段不臆造）；标准库回退同样通过严格对账。

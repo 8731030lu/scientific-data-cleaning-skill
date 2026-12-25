@@ -1,6 +1,6 @@
 {
   "case_id": "example-synthetic",
-  "skill_version": "3.0.1",
+  "skill_version": "3.1.0",
   "summary": {
     "cell_changes": 18,
     "conflicts": 1,

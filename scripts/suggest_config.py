@@ -17,6 +17,7 @@ import json
 import re
 import sqlite3
 import sys
+import unicodedata
 from pathlib import Path
 
 try:
@@ -26,8 +27,11 @@ except Exception:
     pass
 
 UNIT_RE = re.compile(
-    r"(mg/L|μg/mL|µg/mL|ug/mL|ng/mL|g/L|mg/kg|μg/kg|µg/kg|μmol/L|µmol/L|umol/L|mmol/L|mol/L|"
-    r"nmol/L|ppm|ppb|μM|µM|uM|mM|nm|μm|µm|um|mm|cm|mL|μL|µL|uL|L|mg|μg|µg|ug|g|kg|%|°C|℃)")
+    r"(?<![A-Za-z_])(mg/L|μg/mL|µg/mL|ug/mL|ng/mL|g/L|mg/kg|μg/kg|µg/kg|μmol/L|µmol/L|umol/L|mmol/L|mol/L|"
+    r"nmol/L|ppm|ppb|μM|µM|uM|mM|nm|μm|µm|um|mm|cm|mL|μL|µL|uL|L|mg|μg|µg|ug|g|kg|%|°C|℃)(?![A-Za-z_])")
+COL_LIST_LINE_RE = re.compile(
+    r"(?:columns?|column\s+names?|required\s+columns?|字段(?:名)?|列(?:名)?|包含(?:以下)?(?:列|字段)|输出列)\s*[:：]",
+    re.I)
 RANGE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:-|–|—|~|～|到|至)\s*(\d+(?:\.\d+)?)")
 CONVERT_RE = re.compile(r"(?:换算为|换算成|转换为|转成|convert(?:ed)?\s+to)\s*[:：]?\s*([A-Za-zμµ%/°℃]+(?:\s*/\s*[A-Za-z]+)?)")
 MISSING_TOKENS = ["-9999", "-999", "<LOD", "<LOQ", "<DL", "N/A", "NA", "NULL", "null", "None", "ND", "未检出", "低于检出限", "BDL"]
@@ -83,9 +87,12 @@ def suggest_fields(header, data, dict_sources, single_source_label=False, table_
         vals = [r[ci] if ci < len(r) else "" for r in data]
         kind = infer_kind(col, vals)
         hit_lines = []
+        col_re = re.compile(rf"(?<![\w]){re.escape(col)}(?![\w])", re.I) if col else None
         for fname, lines in dict_sources:
             for i, ln in enumerate(lines):
-                if col and col.lower() in ln.lower():
+                if not col or COL_LIST_LINE_RE.search(ln):
+                    continue
+                if col_re.search(ln):
                     label = f"L{i + 1}" if single_source_label or not fname else f"{fname}:L{i + 1}"
                     ctx = " ".join(lines[max(0, i - 6):i + 1]).lower()
                     prio = 0 if (hint_variants and (
@@ -250,19 +257,45 @@ def _preview_sqlite(path: Path):
                           "query": f'SELECT * FROM "{t}"', "name": path.stem}
 
 
-def _preview_xlsx(path: Path):
+def _safe_table_name(raw, fallback):
+    s = unicodedata.normalize("NFKC", str(raw or "")).strip()
+    s = re.sub(r"[^\w.-]+", "_", s, flags=re.UNICODE).strip("._-")
+    if not s:
+        s = fallback
+    return s[:48]
+
+
+def _preview_xlsx_sheets(path: Path):
+    """读取 XLSX 全部非空 sheet，返回 [(header, data, spec), ...]；多 sheet 时逐 sheet 建表。"""
     try:
         import pandas as pd
     except Exception:
-        return None
-    raw = pd.read_excel(path, dtype=object, sheet_name=0,
-                        engine="openpyxl" if path.suffix.lower() == ".xlsx" else None)
-    header = [str(c).strip() for c in raw.columns]
-    data = []
-    for _, r in raw.head(50).iterrows():
-        data.append(["" if (v is None or (isinstance(v, float) and v != v)) else str(v) for v in r.tolist()])
-    return header, data, {"path": path.name, "kind": path.suffix.lower().lstrip("."),
-                          "sheet": 0, "name": path.stem}
+        return []
+    try:
+        sheets = pd.read_excel(path, dtype=object, sheet_name=None,
+                               engine="openpyxl" if path.suffix.lower() == ".xlsx" else None)
+    except Exception:
+        return []
+    if not isinstance(sheets, dict):
+        sheets = {0: sheets}
+    names = list(sheets.keys())
+    multi = len(names) > 1
+    infos = []
+    for idx, (sname, raw) in enumerate(sheets.items()):
+        if raw is None or len(raw.columns) == 0 or len(raw) == 0:
+            continue
+        header = [str(c).strip() for c in raw.columns]
+        data = []
+        for _, r in raw.head(50).iterrows():
+            data.append(["" if (v is None or (isinstance(v, float) and v != v)) else str(v) for v in r.tolist()])
+        spec = {"path": path.name, "kind": path.suffix.lower().lstrip("."),
+                "sheet": sname, "sheet_index": idx}
+        if multi:
+            spec["name"] = _safe_table_name(sname, f"{path.stem}_{idx + 1}")
+        else:
+            spec["name"] = path.stem
+        infos.append((header, data, spec))
+    return infos
 
 
 def _pick_case_id(cj, default):
@@ -311,41 +344,49 @@ def suggest_from_case_dir(case_dir: Path):
     case_json, case_id = {}, case_dir.name
     if case_json_path:
         try:
-            case_json = json.loads(case_json_path.read_text(encoding="utf-8"))
+            case_json = json.loads(case_json_path.read_text(encoding="utf-8-sig"))
             case_id = _pick_case_id(case_json, case_id)
         except Exception:
             pass
 
     dict_sources = []
+    wo_sources = []
     for p in text_files:
         try:
-            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[:400]
+            all_lines = p.read_text(encoding="utf-8-sig", errors="replace").splitlines()
         except Exception:
             continue
-        dict_sources.append((_rel_posix(p, case_dir), lines))
+        rel = _rel_posix(p, case_dir)
+        dict_sources.append((rel, all_lines[:400]))
+        if all_lines and p.name.lower() != "task.md":
+            wo_sources.append((rel, all_lines[:1200]))
     if isinstance(case_json, dict):
         embedded = _case_json_dict_lines(case_json)
         if embedded:
             dict_sources.append(("case.json", embedded))
+            wo_sources.append(("case.json", embedded))
 
     previews = []
     for p in data_files:
         suf = p.suffix.lower()
+        infos = []
         try:
             if suf in (".csv", ".tsv"):
                 info = _preview_csv(p)
+                infos = [info] if info else []
             elif suf in (".db", ".sqlite", ".sqlite3"):
                 info = _preview_sqlite(p)
+                infos = [info] if info else []
             else:
-                info = _preview_xlsx(p)
+                infos = _preview_xlsx_sheets(p)
         except Exception:
-            info = None
-        if not info:
-            continue
-        header, data, spec = info
-        spec["path"] = _rel_posix(p, case_dir)
-        spec["name"] = p.stem
-        previews.append((spec, header, data))
+            infos = []
+        for info in infos:
+            header, data, spec = info
+            spec["path"] = _rel_posix(p, case_dir)
+            if not spec.get("name"):
+                spec["name"] = p.stem
+            previews.append((spec, header, data))
 
     if not previews:
         return {"case_id": case_id, "inputs": [], "fields": {},
@@ -497,6 +538,19 @@ def suggest_from_case_dir(case_dir: Path):
         cfg["cross_table"] = cross_table
     if case_json_path:
         cfg["case_json"] = "case.json"
+    # 工单输出契约：解析明确写出的交付文件名/列清单（仅当确实解析到文件时写入）
+    if wo_sources:
+        try:
+            import workorder_spec
+            wo_spec = workorder_spec.parse_workorder_outputs(wo_sources)
+            input_names = {p.name.lower() for p in data_files} | {"case.json", "task.md"}
+            if wo_spec.get("files"):
+                wo_spec["files"] = [f for f in wo_spec["files"]
+                                    if str(f.get("file", "")).lower() not in input_names]
+            if wo_spec.get("files"):
+                cfg["workorder_spec"] = wo_spec
+        except Exception:
+            pass
     return cfg
 
 

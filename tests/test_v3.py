@@ -109,6 +109,17 @@ class TestTextAndUnits(Base):
         self.assertEqual(rc.canonicalize_units_in_text("12.5 mg l-1"), "12.5 mg/L")
         self.assertEqual(rc.unit_conversion_factor("ng/mL", "mg/L"), Decimal("0.001"))
         self.assertEqual(rc.unit_conversion_factor("ug/mL", "μg/mL"), Decimal("1"))
+        # 量纲扩展与 mm/mM 消歧
+        self.assertEqual(rc.canonical_unit("mm"), "mm")
+        self.assertEqual(rc.canonical_unit("mM"), "mM")
+        self.assertEqual(rc.canonical_unit("mL min-1"), "mL/min")
+        self.assertEqual(rc.unit_conversion_factor("mM", "μM"), Decimal("1000"))
+        self.assertEqual(rc.unit_conversion_factor("mmol/L", "mol/L"), Decimal("0.001"))
+        self.assertEqual(rc.unit_conversion_factor("mg", "g"), Decimal("0.001"))
+        self.assertEqual(rc.unit_conversion_factor("mL", "L"), Decimal("0.001"))
+        self.assertEqual(rc.unit_conversion_factor("mm", "cm"), Decimal("0.1"))
+        self.assertEqual(rc.unit_conversion_factor("%", "ppm"), Decimal("10000"))
+        self.assertIsNone(rc.unit_conversion_factor("mg/L", "mg/kg"))  # 不同量纲拒绝换算
 
     def test_key_norm_units_groups_spellings(self):
         flags = ["strip", "casefold", "fullwidth", "units"]
@@ -389,6 +400,137 @@ note: 备注
         self.assertEqual(ct["keys_in_multiple_tables"], 1)
         self.assertEqual(ct["conflicts_total"], 0)
         self.assertTrue(read_json(out / "report_reconciliation.json")["all_match"])
+
+    def test_workorder_output_aliases_and_columns(self):
+        case = self.tmp / "wo"
+        case.mkdir()
+        write_text(case / "dictionary.md", """# 数据字典
+缺失码: -999, <LOD
+## raw 数据字典
+sample_id: 样品编号
+conc: 质量浓度；单位 mg/L；QC 范围 0-100 mg/L；换算为 mg/L
+note: 备注
+""")
+        write_text(case / "raw.csv", "sample_id,conc,note\nS-01,2.5,ok\nS-02,<LOD,low\n")
+        write_text(case / "task.md", "# Runtime contract\n提交 result.json、GITHUB_URL.txt 与 SUBMISSION.md；输入 raw.csv。\n")
+        # case.json 带 UTF-8 BOM，验证 BOM 容错与契约文件名映射
+        (case / "case.json").write_bytes(json.dumps({
+            "case_id": "wo-demo",
+            "output_contract": {
+                "case_id": "案例编号",
+                "cleaned_data": "清洗后的主表文件 cleaned_data.csv",
+                "workorder_spec": "工单核对 workorder_spec.json",
+                "reviewer_note": "无法映射字段",
+            },
+        }, ensure_ascii=False).encode("utf-8-sig"))
+        write_text(case / "workorder.md", """# 清洗工单
+## 输出要求
+- 输出清洗后的主表：`cleaned_data.csv`
+- 输出列：sample_id, conc_mgL, note
+- 交付补充表：`cleaned_extra.csv`
+- columns: sample_id, does_not_exist
+- 质量报告：`quality_report.md`
+- 输入文件 data.csv 不要求输出
+""")
+        wk, out = self.tmp / "wo_wk", self.tmp / "wo_out"
+        code = rc.main(["--auto", str(case), "--workdir", str(wk), "--out", str(out), "--strict"])
+        self.assertEqual(code, 0)
+        ws = read_json(out / "workorder_spec.json")
+        self.assertEqual(ws["requested"], ["cleaned_data.csv", "cleaned_extra.csv", "quality_report.md"])
+        sat = {s["file"]: s for s in ws["satisfied"]}
+        self.assertEqual(sat["cleaned_data.csv"]["action"], "alias_with_columns")
+        self.assertEqual(sat["cleaned_data.csv"]["source"], "cleaned_raw.csv")
+        self.assertEqual(sat["cleaned_extra.csv"]["action"], "alias_full_fallback")
+        self.assertEqual(sat["cleaned_extra.csv"]["columns_unresolved"], ["does_not_exist"])
+        self.assertEqual([a["file"] for a in ws["already_present"]], ["quality_report.md"])
+        self.assertEqual([(u["file"], u["reason"]) for u in ws["unresolved"]],
+                         [("cleaned_extra.csv", "columns_not_found")])
+        # 指定列视图：请求列名写回表头，conc_mgL 规范化匹配到 conc__mg/L
+        with open(out / "cleaned_data.csv", newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(list(rows[0].keys()), ["sample_id", "conc_mgL", "note"])
+        self.assertEqual(rows[0]["sample_id"], "S-01")
+        self.assertEqual(rows[0]["conc_mgL"], "2.5")
+        res = read_json(out / "result.json")
+        self.assertEqual(res["case_id"], "wo-demo")
+        self.assertEqual(res["cleaned_data"], "cleaned_data.csv")
+        self.assertEqual(res["workorder_spec"], "workorder_spec.json")
+        self.assertEqual(res["output_contract"]["unresolved"], ["reviewer_note"])
+        self.assertEqual(res["workorder"]["requested"], ws["requested"])
+        self.assertEqual(res["workorder"]["unresolved"], ["cleaned_extra.csv"])
+        self.assertIn("cleaned_data.csv", res["artifacts"]["workorder"]["files"])
+        # 工单列清单行不得污染字段推断：note 保持文本，parse_errors 为 0
+        m = read_json(out / "report_metrics.json")
+        self.assertEqual(m["summary"]["parse_errors"], 0)
+        self.assertEqual(m["tables"]["raw"]["fields"]["conc"]["stats"]["n_valid"], 1)
+        self.assertNotIn("stats", m["tables"]["raw"]["fields"]["note"])
+        self.assertTrue(read_json(out / "report_reconciliation.json")["all_match"])
+        self.assertTrue(verify_evidence.verify(out)["all_ok"])
+        # 标准库回退同样执行工单输出
+        out_s = self.tmp / "wo_out_S"
+        cp = subprocess.run([sys.executable, "-S", str(ROOT / "scripts" / "minimal_run.py"),
+                             "--auto", str(case), "--workdir", str(self.tmp / "wo_wk_S"),
+                             "--out", str(out_s), "--strict"],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        self.assertEqual(cp.returncode, 0, cp.stdout[-1500:] + cp.stderr[-1500:])
+        self.assertEqual(read_json(out_s / "workorder_spec.json")["requested"], ws["requested"])
+        with open(out_s / "cleaned_data.csv", newline="", encoding="utf-8") as f:
+            rows_s = list(csv.DictReader(f))
+        self.assertEqual(list(rows_s[0].keys()), ["sample_id", "conc_mgL", "note"])
+
+    def test_multi_sheet_xlsx_auto(self):
+        try:
+            from openpyxl import Workbook
+        except Exception:
+            self.skipTest("openpyxl not installed")
+        case = self.tmp / "xlsxcase"
+        case.mkdir()
+        write_text(case / "dictionary.md", """# 数据字典
+缺失码: -999, <LOD
+## t1 数据字典
+sample_id: 样品编号
+conc: 质量浓度；单位 mg/L；QC 范围 0-100 mg/L
+note: 备注
+## t2 数据字典
+sample_id: 样品编号
+conc: 质量浓度；单位 μg/mL；QC 范围 0-100 μg/mL
+note: 备注
+""")
+        wb = Workbook()
+        ws1 = wb.active
+        ws1.title = "t1"
+        ws1.append(["sample_id", "conc", "note"])
+        ws1.append(["S1", "2.0", "ok"])
+        ws1.append(["S2", "3.0", "ok"])
+        ws2 = wb.create_sheet("t2")
+        ws2.append(["sample_id", "conc", "note"])
+        ws2.append(["S1", "2.0", "ok"])
+        ws2.append(["S2", "3.5", "ok"])
+        ws2.append(["S3", "4.0", "ok"])
+        wb.save(case / "workbook.xlsx")
+        wk, out = self.tmp / "xlsx_wk", self.tmp / "xlsx_out"
+        code = rc.main(["--auto", str(case), "--workdir", str(wk), "--out", str(out), "--strict"])
+        self.assertEqual(code, 0)
+        cfg = read_json(wk / "auto_config.json")
+        self.assertEqual(sorted(i["name"] for i in cfg["inputs"]), ["t1", "t2"])
+        self.assertEqual(sorted(i["sheet"] for i in cfg["inputs"]), ["t1", "t2"])
+        self.assertTrue((out / "cleaned_t1.csv").exists())
+        self.assertTrue((out / "cleaned_t2.csv").exists())
+        m = read_json(out / "report_metrics.json")
+        self.assertEqual(sorted(m["tables"].keys()), ["t1", "t2"])
+        self.assertEqual(m["tables"]["t1"]["rows_out"], 2)
+        self.assertEqual(m["tables"]["t2"]["rows_out"], 3)
+        self.assertEqual(m["tables"]["t2"]["fields"]["conc"]["stats"]["unit"], "μg/mL")
+        ct = read_json(out / "cross_table_report.json")
+        self.assertEqual(ct["keys_total_unique"], 3)
+        self.assertEqual(ct["keys_in_multiple_tables"], 2)
+        self.assertEqual(ct["canonical_units"], {"conc": "mg/L"})
+        self.assertEqual(ct["comparisons"]["conc"], {"match": 1, "mismatch": 1, "partial_missing": 0})
+        with open(out / "cleaned_t2.csv", newline="", encoding="utf-8") as f:
+            t2 = {r["sample_id"]: r for r in csv.DictReader(f)}
+        self.assertEqual(t2["S2"]["conc__mg/L"], "3.5")
+        self.assertTrue(read_json(out / "report_reconciliation.json")["all_match"])
+        self.assertTrue(verify_evidence.verify(out)["all_ok"])
 
     def test_embedded_dictionary_and_required_outputs_id_fallback(self):
         case = self.tmp / "emb"

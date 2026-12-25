@@ -46,7 +46,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation, getcontext
 from pathlib import Path
 
-SKILL_VERSION = "3.0.1"
+SKILL_VERSION = "3.1.0"
 getcontext().prec = 28
 
 LOG_LINES = []
@@ -154,7 +154,7 @@ def read_table(spec: dict, base_dir: Path = None) -> tuple:
             s[mask] = ""
             raw[col] = s
         df = raw
-        note = "kind=xlsx, 单元格按显示字符串读入, 空单元格记为 ''"
+        note = f"kind={kind} sheet={spec.get('sheet', 0)!r}, 单元格按显示字符串读入, 空单元格记为 ''"
     elif kind in ("sqlite", "db"):
         query = spec.get("query")
         if not query:
@@ -1204,6 +1204,21 @@ def run(cfg: dict, workdir: Path, strict: bool = False, out_dir=None) -> int:
 
     # 结果与证据
     _write_result_json(out, case_id, failures, uncertainties, summary, input_info, change_log, all_metrics)
+    # 工单指定输出（此时核心报告/result 均已存在；随后更新 result 的工作单摘要）
+    if cfg.get("workorder_spec") or cfg.get("workorder_outputs"):
+        try:
+            import workorder_spec
+            wo_res = workorder_spec.apply_workorder_outputs(
+                out, cfg.get("workorder_spec"), list(all_metrics["tables"].keys()),
+                SKILL_VERSION, explicit=cfg.get("workorder_outputs"))
+            if wo_res:
+                _update_result_json_workorder(out)
+                log(f"工单输出: requested={len(wo_res.get('requested', []))} "
+                    f"satisfied={len(wo_res.get('satisfied', []))} "
+                    f"already={len(wo_res.get('already_present', []))} "
+                    f"unresolved={len(wo_res.get('unresolved', []))}")
+        except Exception as exc:
+            failures.append({"step": "workorder_outputs", "error": str(exc)})
     _apply_output_contract(out, cfg.get("case_json"), base_dir)
     _write_evidence_manifest(out, case_id, input_info)
     _write_run_manifest(out, cfg, workorder, failures, seed, t0, warnings)
@@ -1777,6 +1792,26 @@ def _guess_contract_value(key, hint, out, result, skill_version):
         return result[key]
     if key in summary:
         return summary[key]
+    # 契约字段名/描述直接点名已存在的输出文件时优先返回该文件
+    if (out / key).is_file():
+        return key
+    for fn in re.findall(r"[\w.\-\u4e00-\u9fff]+\.(?:csv|tsv|json|md|txt)", str(hint or "")):
+        if (out / fn).is_file():
+            return fn
+    if has("workorder", "工单"):
+        if has("spec", "文件", "file", "path"):
+            if (out / "workorder_spec.json").exists():
+                return "workorder_spec.json"
+        if (out / "workorder_spec.json").exists():
+            try:
+                wo = json.loads((out / "workorder_spec.json").read_text(encoding="utf-8"))
+                if has("file", "files", "文件", "产物"):
+                    return [s.get("file") for s in wo.get("satisfied", [])]
+                return {"requested": wo.get("requested", []),
+                        "satisfied": [s.get("file") for s in wo.get("satisfied", [])],
+                        "unresolved": [u.get("file") for u in wo.get("unresolved", [])]}
+            except Exception:
+                pass
     if has("case_id", "case id", "案例编号"):
         return result.get("case_id")
     if has("status", "状态") and not has("report", "报告"):
@@ -1884,7 +1919,7 @@ def _apply_output_contract(out: Path, case_json_path, case_dir=None):
             json.dumps(check, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
         return check
     try:
-        cj = json.loads(p.read_text(encoding="utf-8"))
+        cj = json.loads(p.read_text(encoding="utf-8-sig"))
     except Exception as exc:
         check = {"source": str(case_json_path), "found": True, "required": [], "present": [], "auto_filled": [],
                  "unresolved": [], "note": f"case.json 解析失败: {exc}"}
@@ -1900,7 +1935,7 @@ def _apply_output_contract(out: Path, case_json_path, case_dir=None):
         for cand in (Path(case_dir) / "result.json", Path(case_dir) / "templates" / "result.json"):
             if cand.exists():
                 try:
-                    template = json.loads(cand.read_text(encoding="utf-8"))
+                    template = json.loads(cand.read_text(encoding="utf-8-sig"))
                     break
                 except Exception:
                     pass
@@ -1945,6 +1980,30 @@ def _write_csv(path: Path, header, rows):
             w.writerow(r)
 
 
+def _update_result_json_workorder(out: Path):
+    """把 workorder_spec.json 摘要写入 result.json（保持确定性排序）。"""
+    result_path, spec_path = out / "result.json", out / "workorder_spec.json"
+    if not result_path.exists() or not spec_path.exists():
+        return
+    try:
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        wo = json.loads(spec_path.read_text(encoding="utf-8"))
+        result.setdefault("artifacts", {})["workorder"] = {
+            "spec": "workorder_spec.json",
+            "files": [s.get("file") for s in wo.get("satisfied", [])],
+        }
+        result["workorder"] = {
+            "requested": wo.get("requested", []),
+            "satisfied": [s.get("file") for s in wo.get("satisfied", [])],
+            "already_present": [a.get("file") for a in wo.get("already_present", [])],
+            "unresolved": [u.get("file") for u in wo.get("unresolved", [])],
+        }
+        result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True),
+                               encoding="utf-8")
+    except Exception:
+        pass
+
+
 def _write_result_json(out: Path, case_id, failures, uncertainties, summary, input_info, change_log, metrics):
     result = {
         "case_id": case_id,
@@ -1986,6 +2045,21 @@ def _write_result_json(out: Path, case_id, failures, uncertainties, summary, inp
             "conflicts_total": ct.get("conflicts_total"),
             "report": "cross_table_report.json",
         }
+    if (out / "workorder_spec.json").exists():
+        try:
+            wo = json.loads((out / "workorder_spec.json").read_text(encoding="utf-8"))
+            result["artifacts"]["workorder"] = {
+                "spec": "workorder_spec.json",
+                "files": [s.get("file") for s in wo.get("satisfied", [])],
+            }
+            result["workorder"] = {
+                "requested": wo.get("requested", []),
+                "satisfied": [s.get("file") for s in wo.get("satisfied", [])],
+                "already_present": [a.get("file") for a in wo.get("already_present", [])],
+                "unresolved": [u.get("file") for u in wo.get("unresolved", [])],
+            }
+        except Exception:
+            pass
     (out / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True),
                                      encoding="utf-8")
 
@@ -2103,7 +2177,7 @@ def _write_empty_outputs(out: Path, case_id, failures, warnings):
 # ============================================================ CLI
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="配置驱动的科研数据清洗流水线 (Skill v3.0.1)")
+    ap = argparse.ArgumentParser(description="配置驱动的科研数据清洗流水线 (Skill v3.1.0)")
     ap.add_argument("config", nargs="?", help="定义 CONFIG 的 .py 文件")
     ap.add_argument("--auto", metavar="CASE_DIR", default=None,
                     help="一键模式：扫描 case 目录（case.json/字典/工单/数据表），自动推断配置并运行")
@@ -2161,7 +2235,7 @@ def main(argv=None):
     sys.path.insert(0, str(config_path.parent))
     try:
         ns = {}
-        exec(compile(config_path.read_text(encoding="utf-8"), str(config_path), "exec"), ns)
+        exec(compile(config_path.read_text(encoding="utf-8-sig"), str(config_path), "exec"), ns)
         cfg = ns.get("CONFIG")
         if not isinstance(cfg, dict):
             raise ValueError("config 中未找到 CONFIG 字典")

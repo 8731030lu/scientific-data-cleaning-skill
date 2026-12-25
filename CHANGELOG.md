@@ -1,5 +1,14 @@
 # 变更日志（CHANGELOG）
 
+## v3.1.0 — 2026-12-25（无反馈加固：工单输出契约 + 多 sheet XLSX + 量纲扩展，不提交）
+
+在 v3.0.1 平台评分 74（attempt 172241，无案例级反馈）后，按本地可验证方向加固：
+- **工单输出契约**：新增 `scripts/workorder_spec.py`（纯标准库）。从 task/workorder/字典文本解析"输出/交付/生成/列："语境下明确写出的交付文件名与列清单；核心产物（`result.json`/`quality_report.md` 等）确认已存在；按单表/表名/merged_master 映射生成别名文件；请求列名按规范化匹配（如 `conc_mgL` ↔ `conc__mg/L`），全部命中输出列视图，部分命中回退整表并记录缺失列；无法映射写 `workorder_spec.json` 的 `unresolved`，不覆盖核心产物、不臆造。主流水线与 `minimal_run.py` 均支持；`result.json` 增加 `workorder` 摘要与 `artifacts.workorder`。
+- **多 sheet XLSX**：`suggest_fields` 自动模式读取工作簿全部非空 sheet，逐 sheet 建表（单 sheet 保持原文件名 stem；多 sheet 用 sheet 名安全化命名），`read_table` 支持按 sheet 名读取并记录；`requirements.txt` 增加 `openpyxl>=3.1`。
+- **单位量纲扩展与消歧**：`units.py` 增加摩尔浓度、质量、体积、长度、质量分数（%↔ppm↔ppb↔mg/kg）量纲内倍率，跨量纲返回 None 拒绝换算；修复 `mm`（毫米）与 `mM`（毫摩尔）大小写归一冲突；支持 `mL min-1` 等写法；结果文本单位归一正则扩展至摩尔浓度。
+- **测试**：新增工单输出别名与列视图（含标准库回退）、多 sheet XLSX 自动建表两项端到端测试，并在单位测试中扩展量纲与消歧断言；总测试 40 项；金标准、示例输出与 benchmark 同步重生成。
+- **提交策略**：本版仅本地验证与 dry-run，不向 Playground 提交；平台最佳保持 v2/v3.0.1 的 74 分。
+
 ## v3.0.1 — 2026-12-20（提交前彩排修复）
 
 针对提交前隔离彩排与贴近题面的合成案例修复的问题：

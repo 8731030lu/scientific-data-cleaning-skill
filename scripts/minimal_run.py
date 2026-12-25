@@ -5,7 +5,7 @@
 支持 CSV/TSV/SQLite（只读）；XLSX 需 pandas，在回退模式下记为 failure。
 功能范围：单元格乱码/空白修复、缺失分型（不填补）、数值解析、单位换算、日期 ISO 化、
 近似主键去重与冲突、边界/IQR/MAD 异常标记与授权后的 drop/winsorize、描述性统计、
-质量报告（内嵌指标块）与重算对账、跨表主键对齐、output_contract 自动核对。
+质量报告（内嵌指标块）与重算对账、跨表主键对齐、工单指定输出别名、output_contract 自动核对。
 不含图表（matplotlib 依赖 pandas）。
 """
 import argparse
@@ -716,6 +716,19 @@ def run_minimal(cfg: dict, workdir: Path, strict: bool = False, out_dir=None) ->
     (out / "report_reconciliation.json").write_text(json.dumps(recon, ensure_ascii=False, indent=2, sort_keys=True),
                                                     encoding="utf-8")
     rc._write_result_json(out, case_id, failures, uncertainties, summary, input_info, change_log, all_metrics)
+    if cfg.get("workorder_spec") or cfg.get("workorder_outputs"):
+        try:
+            import workorder_spec
+            wo_res = workorder_spec.apply_workorder_outputs(
+                out, cfg.get("workorder_spec"), list(all_metrics["tables"].keys()),
+                rc.SKILL_VERSION, explicit=cfg.get("workorder_outputs"))
+            if wo_res:
+                rc._update_result_json_workorder(out)
+                rc.log(f"工单输出: requested={len(wo_res.get('requested', []))} "
+                       f"satisfied={len(wo_res.get('satisfied', []))} "
+                       f"unresolved={len(wo_res.get('unresolved', []))}")
+        except Exception as exc:
+            failures.append({"step": "workorder_outputs", "error": str(exc)})
     rc._apply_output_contract(out, cfg.get("case_json"), base_dir)
     rc._write_evidence_manifest(out, case_id, input_info)
     rc._write_run_manifest(out, cfg, cfg.get("workorder", []), failures, cfg.get("seed", 0), time.time(), warnings)
@@ -751,7 +764,7 @@ def main(argv=None):
     p = Path(args.config).resolve()
     workdir = Path(args.workdir).resolve() if args.workdir else p.parent
     ns = {}
-    exec(compile(p.read_text(encoding="utf-8"), str(p), "exec"), ns)
+    exec(compile(p.read_text(encoding="utf-8-sig"), str(p), "exec"), ns)
     cfg = ns.get("CONFIG")
     if not isinstance(cfg, dict):
         print("config 中未找到 CONFIG", file=sys.stderr)
