@@ -44,6 +44,12 @@ def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def sha256_lf(path):
+    """跨平台黄金哈希：先把 CRLF 归一为 LF（Windows/Linux 输出逐字节比较）。"""
+    data = Path(path).read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="sdc_test_"))
@@ -472,7 +478,7 @@ class TestGoldRegression(Base):
         self.assertEqual(got, exp)
         exp_h = read_json(GOLD / "expected_hashes.json")
         for rel, h in exp_h.items():
-            self.assertEqual(sha256(w / "out" / rel), h, f"hash mismatch: {rel}")
+            self.assertEqual(sha256_lf(w / "out" / rel), h, f"hash mismatch: {rel}")
         # 证据清单可复验
         ev = read_json(w / "out" / "evidence_manifest.json")
         for a in ev["artifacts"]:
