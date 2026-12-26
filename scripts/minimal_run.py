@@ -449,6 +449,8 @@ def minimal_cross_table(out: Path, cfg: dict, fields: dict, table_names: list):
     key_flags = ccfg.get("key_norm", ["strip", "casefold", "fullwidth", "units"])
     canon_units = dict(ccfg.get("canonical_units") or {})
     fields_map = ccfg.get("field_map") or {}
+    priority_tables = [str(x) for x in (ccfg.get("priority_tables") or [])]
+    priority_resolutions = 0
     tables = {}
     for t in table_names:
         p = out / f"cleaned_{t}.csv"
@@ -512,6 +514,9 @@ def minimal_cross_table(out: Path, cfg: dict, fields: dict, table_names: list):
                     if str(v) != "":
                         vals[t] = str(v)
             distinct = sorted(set(vals.values()))
+            chosen_table = None
+            canonical_val = "|".join(distinct)
+            resolved = "yes"
             if len(present) < 2:
                 status = "single_table"
             elif not distinct:
@@ -522,14 +527,26 @@ def minimal_cross_table(out: Path, cfg: dict, fields: dict, table_names: list):
             else:
                 status = "mismatch"
                 comparisons[fname]["mismatch"] += 1
+                if priority_tables:
+                    for pt in priority_tables:
+                        if pt in vals:
+                            chosen_table = pt
+                            canonical_val = vals[pt]
+                            priority_resolutions += 1
+                            resolved = "no"
+                            break
                 conflicts.append({"key": k, "field": fname,
                                   "values_json": json.dumps({t: kmaps[t][k].get(fname, "") for t in present},
                                                              ensure_ascii=False, sort_keys=True),
                                   "distinct_values_json": json.dumps(distinct, ensure_ascii=False),
-                                  "table_rows_json": "{}", "status": "mismatch", "needs_review": "yes",
+                                  "table_rows_json": "{}", "status": "mismatch", "needs_review": resolved,
+                                  "priority_table": chosen_table or "",
+                                  "priority_value": canonical_val if chosen_table else "",
                                   "basis": ccfg.get("basis", "minimal cross_table")})
-            ro[f"{fname}__canonical"] = "|".join(distinct)
+            ro[f"{fname}__canonical"] = canonical_val
             ro[f"{fname}__status"] = status
+            if priority_tables:
+                ro[f"{fname}__resolved_by"] = chosen_table or ""
             for t in table_names:
                 if fname in headers.get(t, set()):
                     ro[f"{t}.{fname}"] = vals.get(t, "")
@@ -537,6 +554,8 @@ def minimal_cross_table(out: Path, cfg: dict, fields: dict, table_names: list):
     mcols = ["key", "present_in", "n_tables"]
     for f in compare_fields:
         mcols += [f"{f}__canonical", f"{f}__status"]
+        if priority_tables:
+            mcols.append(f"{f}__resolved_by")
     mcols += [f"{t}.{f}" for t in table_names for f in compare_fields if f in headers.get(t, set())]
     report = {"skill_version": rc.SKILL_VERSION, "enabled": True, "keys": keys, "key_norm": key_flags,
               "remove_chars": remove_chars, "tables": {t: {"rows": len(tables[t]), "keys_unique": len(kmaps.get(t, {})),
@@ -547,12 +566,15 @@ def minimal_cross_table(out: Path, cfg: dict, fields: dict, table_names: list):
               "fields_compared": compare_fields,
               "canonical_units": {f: canonical_unit(u) for f, u in canon_units.items()},
               "comparisons": comparisons, "conflicts_total": len(conflicts),
+              "priority_tables": priority_tables, "priority_resolutions": priority_resolutions,
               "merged_rows": len(merged_rows), "unit_harmonization": [], "basis": ccfg.get("basis", "")}
     (out / "cross_table_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True),
                                                  encoding="utf-8")
-    _write_rows(out / "cross_table_conflicts.csv",
-                ["key", "field", "values_json", "distinct_values_json", "table_rows_json", "status",
-                 "needs_review", "basis"], conflicts)
+    conf_cols = ["key", "field", "values_json", "distinct_values_json", "table_rows_json", "status",
+                 "needs_review", "basis"]
+    if priority_tables:
+        conf_cols += ["priority_table", "priority_value"]
+    _write_rows(out / "cross_table_conflicts.csv", conf_cols, conflicts)
     _write_rows(out / "merged_master.csv", mcols, merged_rows)
     return report
 

@@ -28,6 +28,13 @@ ANY_HEAD_RE = re.compile(r"^\s*#{1,6}\s")
 COL_RE = re.compile(
     r"(?:columns?|column\s+names?|required\s+columns?|字段(?:名)?|列(?:名)?|包含(?:以下)?(?:列|字段))\s*[:：]\s*(.+)",
     re.I)
+COL_SECTION_HEAD_RE = re.compile(
+    r"^\s*#{1,6}.*(?:输出列|输出字段|需要(?:的)?列|必选列|列清单|required\s+columns?|output\s+columns?|columns?)",
+    re.I)
+COL_SECTION_LINE_RE = re.compile(
+    r"^\s*[-*+•]?\s*(?:输出列|输出字段|需要列|必选列|required\s+columns?|output\s+columns?|columns?)\s*[:：]\s*$",
+    re.I)
+BULLET_LINE_RE = re.compile(r"^\s*(?:[-*+•]|\d+[.)、])\s+(.+?)\s*$")
 INPUT_LIKE = {
     "case.json", "task.md", "skill.md", "readme.md", "readme_en.md", "dictionary.md",
     "data_dictionary.md", "workorder.md", "config.py", "config_example.py",
@@ -192,7 +199,9 @@ def parse_workorder_outputs(sources):
         if label not in source_labels:
             source_labels.append(label)
         out_section = False
+        col_section = False
         current = None
+        last_target = None
         line_list = list(lines or [])
         for idx, raw in enumerate(line_list, 1):
             s = str(raw).rstrip("\r\n").strip()
@@ -200,7 +209,18 @@ def parse_workorder_outputs(sources):
                 continue
             if ANY_HEAD_RE.match(s):
                 out_section = bool(OUT_HEAD_RE.search(s)) or bool(re.search(r"输出|交付|output|deliverable", s, re.I))
-                current = None
+                if COL_SECTION_HEAD_RE.match(s):
+                    col_section = True
+                    if current is None:
+                        current = last_target
+                else:
+                    col_section = False
+                    current = None
+                    last_target = None
+            elif COL_SECTION_LINE_RE.match(s):
+                col_section = True
+                if current is None:
+                    current = last_target
             elif OUT_HEAD_RE.search(s):
                 out_section = True
 
@@ -246,6 +266,25 @@ def parse_workorder_outputs(sources):
                         item["basis"] = f"{label}:{idx}"
                     current = item
                     last_added = item
+                    last_target = item
+
+            # 多行/项目符号列清单（位于"## 输出列 / columns"等小节内）
+            bullet_cols = []
+            if col_section and not names and not col_match and not ANY_HEAD_RE.match(s):
+                bm = BULLET_LINE_RE.match(s)
+                if bm:
+                    bullet_cols = _parse_cols(bm.group(1))
+                elif (len(s) <= 200 and not re.search(r"[：:]", s)
+                      and not re.search(r"[。；;！？]", s)):
+                    bullet_cols = _parse_cols(s)
+                if bullet_cols:
+                    target = last_added or current or last_target
+                    if target is None and len(order) == 1:
+                        target = files[order[0]]
+                    if target is not None:
+                        target["columns"] = _merge_cols(target["columns"], bullet_cols)
+                    else:
+                        unmatched.append({"basis": f"{label}:{idx}", "columns": bullet_cols})
 
             if col_match:
                 cols = _parse_cols(col_match.group(1))

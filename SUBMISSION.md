@@ -1,4 +1,4 @@
-# SUBMISSION：科研数据清洗 Skill（scientific-data-cleaning，v3.2.0）
+# SUBMISSION：科研数据清洗 Skill（scientific-data-cleaning，v3.2.1）
 
 ## 好任务
 
@@ -8,7 +8,7 @@
 
 ## 好作品
 
-作品是一个可被 Agent 加载的 Skill（`SKILL.md` v3.2.0，YAML frontmatter `name/description` + 可执行协议）+ 配套文本资源（脚本、规则速查、模板、合成示例、测试、基准），全部 UTF-8 文本，≤50 个文件、总量 ≤2MB。
+作品是一个可被 Agent 加载的 Skill（`SKILL.md` v3.2.1，YAML frontmatter `name/description` + 可执行协议）+ 配套文本资源（脚本、规则速查、模板、合成示例、测试、基准），全部 UTF-8 文本，≤50 个文件、总量 ≤2MB。
 
 **怎么用**：评估器将 SKILL.md 安装在 `/skills/weekly-skill` 后，Agent 处理固定案例时按协议执行——**首选一键 `--auto`**：`python /skills/weekly-skill/scripts/run_cleaning.py --auto /input --workdir /app/work/run --out /app/output --strict`，自动扫描 `case.json`/字典/工单/数据表（XLSX 多 sheet 自动逐 sheet 建表），推断 CONFIG（字段单位、QC 范围、多表逐表覆盖、跨表主键、去重、缺失码），运行、生成工单指定交付文件并回填 `output_contract`；工单有特殊规则时改用人工 CONFIG 路径。
 
@@ -20,6 +20,7 @@
 - **纯标准库回退**：无 pandas 时 `--auto` 自动切换 `minimal_run.py`（CSV/TSV/SQLite）。
 - **v3.1.0 无反馈加固**：工单指定交付文件/列清单解析（`workorder_spec.py`，必要时生成列视图或整表回退，`workorder_spec.json` 审计）；多 sheet XLSX 自动逐 sheet 建表（openpyxl）；单位量纲扩展（质量/摩尔浓度、质量、体积、长度、质量分数，跨量纲拒绝）；`mm` 与 `mM` 消歧；工单输出别名覆盖主流水线与标准库回退。
 - **v3.2.0 交付与规则补全**：工单 `.tsv` 真正制表符、`.xlsx` 导出、相对子目录路径与字典中文标签/单位语义列别名；自定义缺失码动态提取；工单异常值 `drop/winsorize`（含 `basis_authorization`）、去重 `keep=first/last`、跨表显式优先级规则；单位新增时间/流速/计数浓度量纲；`.xls` 经 `xlrd` 可选依赖读取；黄金哈希跨平台换行归一与 Ubuntu Python 3.12/3.13 CI 通过。
+- **v3.2.1 工单解析补强**：工单“输出列/columns”小节下的多行项目符号列清单（`- sample_id` 等）及裸行清单可解析到对应文件；跨表优先级支持“以 table_a 为准”单表表述（自动将其置于 `priority_tables` 首位并补齐其余表）；`minimal_run.py` 标准库回退同步实现跨表优先级（`priority_resolutions`、`priority_*` 列与 resolved_by 列）。
 - 保留 v2 的可复核闭环：缺失四类分型不填补、真值 0 保留、异常三判据（bounds+IQR+MAD）默认只标、drop/winsorize 须工单授权、日期 ISO 化/歧义不猜、近似去重与冲突表、报告内嵌指标块 + 重读清洗表重算对账 + `--strict` 退出码 4、确定性重跑、证据清单、42 项单测 + 金标准。
 
 **关键流程**：盘点（case.json/task.md/字典/工单，提取 output_contract 与工单交付文件/列要求）→ 原始快照与编码/分隔符判定 → 文本/乱码修复 → 缺失分型与自定义缺失码 → 数值解析/单位别名与量纲换算 → 日期 ISO 化 → 主键去重/冲突（支持工单 keep 规则）→ 异常诊断与决策（支持工单授权 drop/winsorize）→ 跨表对齐（支持工单优先级）→ 描述性统计 → 图表（若配置）→ 质量报告与真对账 → 结果/工单输出格式转换与契约核对 → 证据清单 → 交付 `/app/output` → 自检（42 项单测、`verify_evidence.py`、确定性哈希一致）。
@@ -28,7 +29,7 @@
 
 **适用条件**：结构化表格清洗（CSV/TSV/Excel/SQLite/PDF 表格转录），材料含字典或工单。**不适用**：原始实验数据再分析、统计建模与假设检验、总体参数推断、缺失填补（工单明确要求除外）。异常处理矩阵覆盖空表、全列缺失、编码无法判定、单位不明、主键冲突、异常决策未授权、配置错误、对账不一致、文件损坏、PDF 无文本层、查询失败、无 pandas 环境与权限不足。
 
-**版本**：v3.2.0（v1 平台 70.6667 → v2 平台 74 → v3.0.1 平台 74/attempt 172241 → v3.1.0 平台 77/attempt 181032 → v3.2.0 为在其上的无案例级反馈本地加固，未提交平台；v3.2.0 新增工单 TSV/XLSX/嵌套路径/语义列别名、自定义缺失码、工单异常/去重/优先级规则、时间/流速/计数浓度量纲与跨平台 CI；详见 CHANGELOG.md）。
+**版本**：v3.2.1（v1 平台 70.6667 → v2 平台 74 → v3.0.1 平台 74/attempt 172241 → v3.1.0 平台 77/attempt 181032 → v3.2.0/v3.2.1 为在其上的无案例级反馈本地加固，未提交平台；v3.2.0 新增工单 TSV/XLSX/嵌套路径/语义列别名、自定义缺失码、工单异常/去重/优先级规则、时间/流速/计数浓度量纲与跨平台 CI；v3.2.1 补多行项目符号列清单、单表优先级表述与标准库回退优先级一致性；详见 CHANGELOG.md）。
 
 ## 好效果
 
@@ -41,5 +42,6 @@
 - 证据链：`evidence_manifest.json` 记录全部数据产物 sha256，`verify_evidence.py` 可复验。
 - v3.1.0 新增彩排：工单指定 `cleaned_data.csv` 按请求列 `sample_id, conc_mgL, note` 输出列视图（`conc_mgL` 规范化匹配 `conc__mg/L`）；不存在的列写入 `workorder_spec.json` unresolved 并回退整表；两 sheet XLSX 自动拆为 t1/t2、共用 id 触发跨表对齐、t2 μg/mL→mg/L 换算。
 - v3.2.0 新增彩排：工单 `results/cleaned_data.tsv` 真正制表符输出、中文标签列 `浓度(mg/L)`/`样品编号`/`质量浓度` 语义匹配、`.xlsx` 别名导出、自定义缺失码 `-99/缺测/—` 全部识别；工单异常值删除（999 被 drop）、重复保留最后一条（A1 保留 12）、跨表冲突按 table_a 优先裁决并记录 `priority_resolutions`。
+- v3.2.1 新增彩排：工单 `## 输出列` 小节项目符号 `- sample_id` / `- 质量浓度` 正确投影到 `cleaned_bullets.csv`；工单单句“跨表冲突以 table_a 为准”解析为 `priority_tables=["table_a","table_b"]`；`minimal_run.py -S` 回退同样得到 1 个冲突、`priority_resolutions=1`、merged A1 conc canonical=12 且 `resolved_by=table_a`。
 
-**边界声明**：合成对照与示例输出只证明方法学差异与可复核性，不代表平台三案例得分；实际效果以平台复评与隐藏溯源为准。v1 获平台 70.6667/100，v2 获 74/100（attempt 166200），v3.0.1 获 74/100（attempt 172241），v3.1.0 获 77/100（attempt 181032，评语均为 "Solid — refine for a more complete and rigorous solution"）；v3.2.0 尚未提交平台。
+**边界声明**：合成对照与示例输出只证明方法学差异与可复核性，不代表平台三案例得分；实际效果以平台复评与隐藏溯源为准。v1 获平台 70.6667/100，v2 获 74/100（attempt 166200），v3.0.1 获 74/100（attempt 172241），v3.1.0 获 77/100（attempt 181032，评语均为 "Solid — refine for a more complete and rigorous solution"）；v3.2.0/v3.2.1 尚未提交平台。

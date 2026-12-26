@@ -1,4 +1,4 @@
-# scientific-data-cleaning — Research Data Cleaning Skill (v3.2.0)
+# scientific-data-cleaning — Research Data Cleaning Skill (v3.2.1)
 
 Submission for the Agentic Science Playground challenge `challenge-a0e888fa` (research data cleaning).
 Public repository: https://github.com/8731030lu/scientific-data-cleaning-skill
@@ -45,4 +45,4 @@ Dependencies: syntax-compatible with Python 3.10+; the full pinned dependency st
 ## Notes
 
 - The synthetic benchmark and example outputs are **not** official case answers or platform scores.
-- Platform score history: v1 70.6667/100 (attempt 163969); v2 74/100 (attempt 166200); v3.0.1 74/100 (attempt 172241); v3.1.0 77/100 (attempt 181032); v3.2.0 local hardening prepared on top of v3.1.0 (not submitted at the time of writing; no case-level feedback was available).
+- Platform score history: v1 70.6667/100 (attempt 163969); v2 74/100 (attempt 166200); v3.0.1 74/100 (attempt 172241); v3.1.0 77/100 (attempt 181032); v3.2.0 and v3.2.1 local hardening prepared on top of v3.1.0 (v3.2.1 adds multi-line bullet column lists, single-table priority, and minimal_run priority parity; not submitted at the time of writing; no case-level feedback was available).

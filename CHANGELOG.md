@@ -1,5 +1,14 @@
 # 变更日志（CHANGELOG）
 
+## v3.2.1 — 2026-12-26（工单多行列清单 + 单表优先级 + 标准库优先级一致，未提交）
+
+在 v3.2.0 已推送 GitHub（main `699400c`、tag/Release v3.2.0、Ubuntu CI 双矩阵通过）后，按提交前审计补两项工单解析缺口：
+- **多行/项目符号列清单**：`workorder_spec.py` 识别 `## 输出列`/`## Columns`/`columns:` 等小节标题，小节内 `- col`、`* col`、编号列表、裸行及逗号分隔清单解析后合并到对应输出文件（标题行不再误吞“输出列”作为列名）；仍保留单行 `列：` 规则与整表回退/未命中列记录。
+- **单表优先级表述**：`suggest_config.extract_workorder_rules()` 对“以 table_a 为准 / prefer table_a”等只提及一个表名的优先级语句，将 `table_a` 置于 `priority_tables` 首位并按 `tables` 顺序补齐其余表；多表优先级排序与否定句过滤保持不变。
+- **标准库回退一致**：`minimal_run.py` 跨表对齐同步实现 `priority_tables`：mismatch 时 canonical 取首选表值、`priority_resolutions` 计数、冲突表增加 `priority_table/priority_value`、merged 增加 `<field>__resolved_by`，`needs_review` 标 `no`。
+- **测试**：扩展既有 v3.2 端到端测试（不新增测试文件/方法，总数仍 42）：工单新增 `## 输出列` 项目符号文件 `cleaned_bullets.csv` 并核对列投影；跨表工单改为单句“以 table_a 为准”并断言 `priority_tables=["table_a","table_b"]`；增加 `minimal_run.py -S` 回退断言（冲突 1、`priority_resolutions=1`、A1 canonical=12、`resolved_by=table_a`）。
+- **版本与文档**：版本统一为 v3.2.1（SKILL/README/README_EN/SUBMISSION/templates/examples/benchmark/CHANGELOG/UNITS 参考未变），重新生成金标准、示例输出与 benchmark；包仍为 49 文件（≤50），不提交 Playground。
+
 ## v3.2.0 — 2026-12-26（交付格式/工单规则/缺失码/量纲补全，未提交）
 
 在 v3.1.0 平台评分 77/100（attempt 181032，较此前 74 提升 3 分，仍无案例级分项反馈）后，按代码审计的静默缺口做定向加固：

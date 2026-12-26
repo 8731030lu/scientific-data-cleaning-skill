@@ -151,6 +151,11 @@ def extract_workorder_rules(sources, numeric_fields, table_names):
                     mentioned.sort(key=lambda t: line.find(t))
                     rules["priority_tables"] = mentioned
                     rules["priority_basis"] = basis
+                elif len(mentioned) == 1:
+                    only = mentioned[0]
+                    rest = [str(x) for x in (table_names or []) if str(x) != only]
+                    rules["priority_tables"] = [only] + rest
+                    rules["priority_basis"] = basis
     return rules
 DATA_SUFFIXES = {".csv", ".tsv", ".xlsx", ".xls", ".db", ".sqlite", ".sqlite3"}
 TEXT_SUFFIXES = {".md", ".txt", ".json", ".yaml", ".yml"}

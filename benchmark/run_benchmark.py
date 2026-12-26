@@ -226,7 +226,7 @@ def main():
         L.append(f"- 期望异常标记：{'/'.join(TRUTH['outlier_ids_expected'])}（物理范围 0–100 mg/L + 分布诊断）")
         L.append(f"- 有效数值行 {TRUTH['valid_numeric_rows']} 行须完成 mg/L→μg/mL 换算且可逆\n")
         L.append("## 对照结果\n")
-        L.append("| 指标 | 朴素基线 | Skill 流水线 (v3.2.0) |")
+        L.append("| 指标 | 朴素基线 | Skill 流水线 (v3.2.1) |")
         L.append("|---|---|---|")
         L.append(f"| 输出行数（期望 {TRUTH['rows_out_expected']}） | {bs['rows_out']} | {sk['rows_out']} |")
         L.append(f"| 缺失格正确标注/保持缺失（期望 {TRUTH['missing_cells_conc']}） | {bs['missing_correct']} | {sk['missing_correct']} |")

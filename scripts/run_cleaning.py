@@ -46,7 +46,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation, getcontext
 from pathlib import Path
 
-SKILL_VERSION = "3.2.0"
+SKILL_VERSION = "3.2.1"
 getcontext().prec = 28
 
 LOG_LINES = []
@@ -2203,7 +2203,7 @@ def _write_empty_outputs(out: Path, case_id, failures, warnings):
 # ============================================================ CLI
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="配置驱动的科研数据清洗流水线 (Skill v3.2.0)")
+    ap = argparse.ArgumentParser(description="配置驱动的科研数据清洗流水线 (Skill v3.2.1)")
     ap.add_argument("config", nargs="?", help="定义 CONFIG 的 .py 文件")
     ap.add_argument("--auto", metavar="CASE_DIR", default=None,
                     help="一键模式：扫描 case 目录（case.json/字典/工单/数据表），自动推断配置并运行")
