@@ -15,11 +15,11 @@ import shutil
 import unicodedata
 from pathlib import Path
 
-FILENAME_SUFFIX = (".csv", ".tsv", ".json", ".md", ".txt")
-BACKTICK_FILE_RE = re.compile(r"`([^`\n]{1,160}?\.(?:csv|tsv|json|md|txt))`", re.I)
+FILENAME_SUFFIX = (".csv", ".tsv", ".json", ".md", ".txt", ".xlsx")
+BACKTICK_FILE_RE = re.compile(r"`([^`\n]{1,160}?\.(?:csv|tsv|json|md|txt|xlsx))`", re.I)
 BARE_FILE_RE = re.compile(
     r"(?<![\w/\\])((?:[A-Za-z0-9_.\-]+/)*[A-Za-z0-9_\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff.\-]{0,80}"
-    r"\.(?:csv|tsv|json|md|txt))(?![\w])", re.I)
+    r"\.(?:csv|tsv|json|md|txt|xlsx))(?![\w])", re.I)
 OUT_VERB_RE = re.compile(
     r"(输出|生成|交付|保存|写入|导出|提交|命名|output|deliver|save|write|export|produce|create|filename|file\s*name)",
     re.I)
@@ -50,7 +50,7 @@ _COL_STOP = {
 
 
 def _norm_file(raw):
-    """把工单中的路径规范为输出目录根下的文件名；输入文件/非法名返回 None。"""
+    """把工单中的相对路径规范为输出目录下路径；输入文件/非法路径返回 None。"""
     if not isinstance(raw, str):
         return None
     s = unicodedata.normalize("NFKC", raw).strip()
@@ -59,16 +59,79 @@ def _norm_file(raw):
     low = s.lower()
     if low.startswith("/input/") or low.startswith("input/"):
         return None
-    name = s.rstrip("/").split("/")[-1].strip()
-    if not name or ".." in name or len(name) > 120:
+    if s.startswith("/") or re.match(r"^[A-Za-z]:", s):
+        return None
+    parts = [p.strip() for p in s.split("/") if p.strip() not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    name = parts[-1]
+    if not name or len(name) > 120:
         return None
     if not name.lower().endswith(FILENAME_SUFFIX):
         return None
     if name.lower() in INPUT_LIKE:
         return None
-    if re.search(r"[\x00-\x1f\x7f]", name):
-        return None
-    return name
+    for p in parts:
+        if len(p) > 120 or re.search(r"[\x00-\x1f\x7f<>:\"|?*]", p):
+            return None
+    return "/".join(parts)
+
+
+def build_field_aliases(fields, table_fields=None):
+    """由字段配置（字段名、字典标签 aliases、单位/convert_to）构建归一化列别名候选。
+
+    返回 {规范键: [源表头候选列名, ...]}；具体表头是否存在由调用方在投影时筛选。
+    """
+    aliases = {}
+    owners = {}
+
+    def _add(fname, key, cands):
+        nk = _norm_col(key)
+        if not nk:
+            return
+        if nk in owners and owners[nk] != fname:
+            owners[nk] = None  # 多字段同名别名：歧义，最后不注册
+            return
+        owners[nk] = fname
+        arr = aliases.setdefault(nk, [])
+        for c in cands:
+            if c and c not in arr:
+                arr.append(c)
+
+    def _units_of(fc):
+        out = []
+        conv = fc.get("convert_to")
+        if isinstance(conv, dict) and conv.get("unit"):
+            out.append(str(conv["unit"]))
+        u = fc.get("unit")
+        if u and str(u).strip().lower() not in ("", "unknown", "未知"):
+            out.append(str(u))
+        try:
+            import units as _units  # 可选：补规范写法
+            for x in list(out):
+                cu = _units.canonical_unit(x)
+                if cu and cu not in out:
+                    out.append(cu)
+        except Exception:
+            pass
+        return [u for u in out if u and u not in ("unknown", "未知")]
+
+    for fname, fc in (fields or {}).items():
+        if not isinstance(fc, dict):
+            continue
+        labels = [fname] + [str(x) for x in (fc.get("aliases") or []) if x]
+        units = _units_of(fc)
+        for lab in labels:
+            same = str(lab).lower() == str(fname).lower()
+            base_c = [fname, f"{fname}__clean", f"{fname}__num", f"{fname}__winsorized"] if same else \
+                     [f"{fname}__clean", f"{fname}__num", f"{fname}__winsorized", fname]
+            _add(fname, lab, base_c)
+            for u in units:
+                uc = [f"{fname}__{u}", f"{fname}__{u.replace(' ', '')}", f"{fname}__clean", f"{fname}__num"]
+                _add(fname, f"{lab}_{u}", uc)
+                _add(fname, f"{lab}{u}", uc)
+                _add(fname, f"{lab}({u})", uc)
+    return {k: v for k, v in aliases.items() if owners.get(k)}
 
 
 def _norm_col(c):
@@ -80,8 +143,8 @@ def _parse_cols(rest):
     """从"列：a, b, c"右侧解析列名列表；过滤说明性文字。"""
     s = (rest or "").strip()
     s = re.sub(r"^[`'\"“”‘’\s]+", "", s)
-    # 去掉中文括注（如 sample_id（样品编号）→ sample_id）
-    s = re.sub(r"[（(][^）)]*[）)]", "", s)
+    # 去掉中文括注（如 sample_id（样品编号）→ sample_id）；保留单位括注如 浓度(mg/L)
+    s = re.sub(r"[（(][^）)]*[\u4e00-\u9fff][^）)]*[）)]", "", s)
     s = s.strip().strip("。；;")
     if not s:
         return []
@@ -94,9 +157,11 @@ def _parse_cols(rest):
         t = t.strip("。；;，,.")
         if not t or len(t) > 64:
             continue
+        if re.search(r"\.(?:csv|tsv|json|md|txt|xlsx)$", t, re.I):
+            continue  # 文件名误被"列："语境捕获，不是请求列
         if t.lower() in _COL_STOP or t in _COL_STOP:
             continue
-        if not re.match(r"^[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff./%°+-]*$", t):
+        if not re.match(r"^[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff./%°+()\[\]-]*$", t):
             continue
         # 纯中文长词多为说明句，不是列名
         if len(t) > 24 and all("\u4e00" <= ch <= "\u9fff" for ch in t):
@@ -215,14 +280,60 @@ def _copy(source: Path, target: Path):
     shutil.copyfile(source, target)
 
 
+def _write_table_full(source: Path, target: Path):
+    """整表别名：.tsv 目标真正写制表符；其余表格格式原样复制；返回写入表头。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.suffix.lower() != ".tsv":
+        shutil.copyfile(source, target)
+        return _csv_header(target) if target.suffix.lower() == ".csv" else []
+    with open(source, newline="", encoding="utf-8") as fin:
+        reader = csv.reader(fin)
+        header = next(reader, [])
+        with open(target, "w", newline="", encoding="utf-8") as fout:
+            w = csv.writer(fout, delimiter="\t", lineterminator="\n")
+            w.writerow(header)
+            for row in reader:
+                w.writerow(row)
+    return header
+
+
+def _write_xlsx(source: Path, target: Path, mapping=None):
+    """由 CSV 源表写 .xlsx（延迟导入 pandas/openpyxl；不可用时返回 (False, [])）。"""
+    try:
+        import pandas as pd
+    except Exception:
+        return False, []
+    try:
+        df = pd.read_csv(source, dtype=str, keep_default_na=False)
+        header = list(df.columns)
+        if mapping:
+            out_df = pd.DataFrame({req: df[src] for req, src in mapping})
+        else:
+            out_df = df
+        target.parent.mkdir(parents=True, exist_ok=True)
+        sheet = re.sub(r"[\[\]:*?/\\]", "_", target.stem)[:31] or "cleaned"
+        with pd.ExcelWriter(target, engine="openpyxl") as xw:
+            out_df.to_excel(xw, index=False, sheet_name=sheet)
+        return True, list(out_df.columns)
+    except Exception:
+        if target.exists():
+            try:
+                target.unlink()
+            except Exception:
+                pass
+        return False, []
+
+
 def _write_projected(source: Path, target: Path, mapping):
-    """mapping: [(requested_name, source_col), ...]；按请求列顺序写出 CSV 视图。"""
+    """mapping: [(requested_name, source_col), ...]；按请求列顺序写 CSV/TSV 视图。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    delim = "\t" if target.suffix.lower() == ".tsv" else ","
     with open(source, newline="", encoding="utf-8") as fin:
         reader = csv.reader(fin)
         header = next(reader, [])
         idx = {h: i for i, h in enumerate(header)}
         with open(target, "w", newline="", encoding="utf-8") as fout:
-            w = csv.writer(fout)
+            w = csv.writer(fout, delimiter=delim, lineterminator="\n")
             w.writerow([req for req, _ in mapping])
             src_idx = [idx.get(col) for _, col in mapping]
             for row in reader:
@@ -235,12 +346,13 @@ def _resolve_source(out: Path, fname: str, item: dict, tables):
         cand = _norm_file(src) or Path(src).name
         if cand and (out / cand).exists():
             return cand, "explicit"
-    low = fname.lower()
+    base = Path(fname).name
+    low = base.lower()
     cleaned = [f"cleaned_{t}.csv" for t in tables if (out / f"cleaned_{t}.csv").exists()]
-    if low.endswith((".csv", ".tsv")):
+    if low.endswith((".csv", ".tsv", ".xlsx")):
         if len(cleaned) == 1:
             return cleaned[0], "single_table"
-        fkey = _alnum(fname)
+        fkey = _alnum(base)
         best = None
         for t in tables:
             tk = _alnum(t)
@@ -253,22 +365,22 @@ def _resolve_source(out: Path, fname: str, item: dict, tables):
                 w in fkey for w in ("merge", "master", "combined", "all", "汇总", "合并")):
             return "merged_master.csv", "merged_master_alias"
     if low.endswith(".md") and (out / "quality_report.md").exists():
-        if any(w in fname for w in ("质量", "报告")) or any(w in low for w in ("report", "quality")):
+        if any(w in base for w in ("质量", "报告")) or any(w in low for w in ("report", "quality")):
             return "quality_report.md", "report_alias"
     if low.endswith(".json"):
         if "result" in low and (out / "result.json").exists():
             return "result.json", "result_alias"
-        if ("metric" in low or "指标" in fname) and (out / "report_metrics.json").exists():
+        if ("metric" in low or "指标" in base) and (out / "report_metrics.json").exists():
             return "report_metrics.json", "metrics_alias"
-        if ("recon" in low or "对账" in fname) and (out / "report_reconciliation.json").exists():
+        if ("recon" in low or "对账" in base) and (out / "report_reconciliation.json").exists():
             return "report_reconciliation.json", "reconciliation_alias"
-        if ("workorder" in low or "工单" in fname) and (out / "workorder_spec.json").exists():
+        if ("workorder" in low or "工单" in base) and (out / "workorder_spec.json").exists():
             return "workorder_spec.json", "workorder_alias"
     return None, None
 
 
-def apply_workorder_outputs(out, spec, tables, skill_version="", explicit=None):
-    """按工单要求生成输出别名文件，并写 workorder_spec.json。无任何要求时返回 None。"""
+def apply_workorder_outputs(out, spec, tables, skill_version="", explicit=None, field_aliases=None):
+    """按工单要求生成输出别名文件/列视图，并写 workorder_spec.json。无任何要求时返回 None。"""
     out = Path(out)
     items = []
     for x in list((spec or {}).get("files", []) or []) + list(explicit or []):
@@ -300,37 +412,41 @@ def apply_workorder_outputs(out, spec, tables, skill_version="", explicit=None):
             order.append(key)
     satisfied, already, unresolved = [], [], []
     tables = list(tables or [])
+    alias_map = field_aliases or {}
     for key in order:
         item = merged[key]
         fname = item["file"]
+        base = Path(fname).name
+        base_low = base.lower()
         target = out / fname
         req_cols = list(item.get("columns") or [])
         basis = item.get("basis", "")
         if target.exists():
             already.append({"file": fname, "reason": "already_present", "basis": basis})
             continue
-        if fname.lower() in PLANNED_CORE:
+        if base_low in PLANNED_CORE:
             already.append({"file": fname, "reason": "core_artifact_planned", "basis": basis})
             continue
-        if fname.lower() in CORE_FILES:
+        if base_low in CORE_FILES:
             src, how = _resolve_source(out, fname, item, tables)
             if src is None:
                 unresolved.append({"file": fname, "reason": "core_artifact_not_produced", "basis": basis})
                 continue
             _copy(out / src, target)
             satisfied.append({"file": fname, "action": "alias", "source": src, "resolved_by": how,
-                              "columns_written": _csv_header(target) if fname.lower().endswith(".csv") else [],
+                              "columns_written": _csv_header(target) if base_low.endswith(".csv") else [],
                               "columns_requested": req_cols, "basis": basis})
             continue
         src, how = _resolve_source(out, fname, item, tables)
         if src is None or not (out / src).exists():
             unresolved.append({
                 "file": fname,
-                "reason": ("ambiguous_tables" if fname.lower().endswith((".csv", ".tsv")) else "no_matching_artifact"),
+                "reason": ("ambiguous_tables" if base_low.endswith((".csv", ".tsv", ".xlsx")) else "no_matching_artifact"),
                 "basis": basis,
             })
             continue
-        if req_cols and src.lower().endswith(".csv"):
+        is_xlsx = base_low.endswith(".xlsx")
+        if req_cols and src.lower().endswith(".csv") and base_low.endswith((".csv", ".tsv", ".xlsx")):
             header = _csv_header(out / src)
             norm_map = {}
             for h in header:
@@ -344,25 +460,52 @@ def apply_workorder_outputs(out, spec, tables, skill_version="", explicit=None):
                     if len(cand) == 1:
                         mapping.append((req, cand[0]))
                     else:
-                        missing.append(req)
+                        chosen = None
+                        for a in alias_map.get(_norm_col(req), []):
+                            if a in header:
+                                chosen = a
+                                break
+                        if chosen:
+                            mapping.append((req, chosen))
+                        else:
+                            missing.append(req)
             if not missing:
-                _write_projected(out / src, target, mapping)
+                if is_xlsx:
+                    ok, written = _write_xlsx(out / src, target, mapping)
+                    if not ok:
+                        unresolved.append({"file": fname, "reason": "xlsx_export_unavailable", "basis": basis})
+                        continue
+                else:
+                    _write_projected(out / src, target, mapping)
+                    written = req_cols
                 satisfied.append({"file": fname, "action": "alias_with_columns", "source": src,
-                                  "resolved_by": how, "columns_written": req_cols,
+                                  "resolved_by": how, "columns_written": written,
                                   "columns_requested": req_cols, "basis": basis})
             else:
-                _copy(out / src, target)
+                if is_xlsx:
+                    ok, written = _write_xlsx(out / src, target, None)
+                    if not ok:
+                        unresolved.append({"file": fname, "reason": "xlsx_export_unavailable", "basis": basis,
+                                           "columns": missing})
+                        continue
+                else:
+                    written = _write_table_full(out / src, target)
                 satisfied.append({"file": fname, "action": "alias_full_fallback", "source": src,
-                                  "resolved_by": how, "columns_written": header,
+                                  "resolved_by": how, "columns_written": written,
                                   "columns_requested": req_cols, "columns_unresolved": missing,
                                   "basis": basis})
                 unresolved.append({"file": fname, "reason": "columns_not_found", "columns": missing,
                                    "basis": basis})
         else:
-            _copy(out / src, target)
-            cols_written = _csv_header(target) if fname.lower().endswith(".csv") else []
+            if is_xlsx:
+                ok, written = _write_xlsx(out / src, target, None)
+                if not ok:
+                    unresolved.append({"file": fname, "reason": "xlsx_export_unavailable", "basis": basis})
+                    continue
+            else:
+                written = _write_table_full(out / src, target)
             satisfied.append({"file": fname, "action": "alias_full", "source": src, "resolved_by": how,
-                              "columns_written": cols_written, "columns_requested": req_cols, "basis": basis})
+                              "columns_written": written, "columns_requested": req_cols, "basis": basis})
     report = {
         "skill_version": skill_version,
         "tables": tables,

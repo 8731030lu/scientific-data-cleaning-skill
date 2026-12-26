@@ -719,9 +719,10 @@ def run_minimal(cfg: dict, workdir: Path, strict: bool = False, out_dir=None) ->
     if cfg.get("workorder_spec") or cfg.get("workorder_outputs"):
         try:
             import workorder_spec
+            alias_map = workorder_spec.build_field_aliases(fields, cfg.get("table_fields"))
             wo_res = workorder_spec.apply_workorder_outputs(
                 out, cfg.get("workorder_spec"), list(all_metrics["tables"].keys()),
-                rc.SKILL_VERSION, explicit=cfg.get("workorder_outputs"))
+                rc.SKILL_VERSION, explicit=cfg.get("workorder_outputs"), field_aliases=alias_map)
             if wo_res:
                 rc._update_result_json_workorder(out)
                 rc.log(f"工单输出: requested={len(wo_res.get('requested', []))} "

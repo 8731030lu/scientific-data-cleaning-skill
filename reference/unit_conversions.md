@@ -1,10 +1,10 @@
-# 单位换算速查（v3.1：别名归一 + 量纲内因子；以数据字典/工单为准）
+# 单位换算速查（v3.2：别名归一 + 量纲内因子；以数据字典/工单为准）
 
 ## 单位写法别名（配置与主键比较前自动归一，见 `reference/unit_aliases.csv`）
 - 质量/体积：`mg/L` ≡ `mg l-1` ≡ `mg L−1` ≡ `mg·L⁻¹` ≡ `mg*l-1`；
   `μg/mL` ≡ `µg/mL` ≡ `ug/mL` ≡ `ug ml-1`；`ng/mL`、`g/L`、`mg/mL`、`μg/L`、`ng/L` 同理。
 - 温度：`°C` ≡ `℃`；摩尔浓度：`μM` ≡ `µM` ≡ `uM`；`mM` 等；注意 `mm`（毫米）与 `mM`（毫摩尔）大小写区分。
-- 流速/计数：`mL/min` ≡ `mL min-1`；`CFU/mL`、`copies/mL`、`IU/mL` 仅做写法归一。
+- 流速/计数：`mL/min` ≡ `mL min-1`，`L/min`、`μL/min` 同量纲换算；`CFU/mL`↔`CFU/L`、`copies/mL`↔`copies/L`、`IU/mL`↔`IU/L` 各自量纲内换算，不同分析物之间拒绝换算；`s`、`min`、`h` 时间量纲内换算。
 - `units.py: canonical_unit()` 实现；主键规范化 flag `"units"` 会把文本中的单位短语统一为规范写法
   （用于"单位写法不一致"的近似重复）；`ug/mL` 等配置单位在运行前自动归一为 `μg/mL`。
 - 无法识别的写法不猜：原样保留，换算跳过并标 `unit_uncertain`。
@@ -35,6 +35,13 @@
 | 体积 | mL → μL | 1e3 |
 | 质量分数 | % → ppm | 1e4 |
 | 质量分数 | ppm → ppb | 1e3 |
+| 时间 | h → min | 60 |
+| 时间 | min → s | 60 |
+| 流速 | L → mL 每分钟（L/min → mL/min） | 1e3 |
+| 流速 | mL/min → L/min | 1e-3 |
+| 计数浓度 | CFU/mL → CFU/L | 1e3 |
+| 计数浓度 | copies/mL → copies/L | 1e3 |
+| 计数浓度 | IU/mL → IU/L | 1e3 |
 | 温度 | °C → K | +273.15（加法换算，非乘法） |
 
 温度等非乘法换算需显式函数；脚本 config 的 `convert_to.factor` 仅支持乘法换算。

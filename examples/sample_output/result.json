@@ -25,7 +25,7 @@
     "detail_file": "change_log.csv"
   },
   "failures": [],
-  "skill_version": "3.1.0",
+  "skill_version": "3.2.0",
   "sources": [
     {
       "bytes": 379,

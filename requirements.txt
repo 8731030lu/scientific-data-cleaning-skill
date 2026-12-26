@@ -5,6 +5,8 @@
 # 完整流水线（CSV/TSV/XLSX/SQLite + 图表）：
 pandas==3.1.2
 numpy==2.5.3
+# 可选：旧版 .xls（BIFF）读取；缺失时 .xls 预览会记 failure 并继续其它表
+xlrd>=2.0
 # XLSX 读写（多 sheet 自动逐 sheet 建表）：缺失时自动模式跳过 XLSX 并记 failure
 openpyxl>=3.1
 # 可选：图表（缺失时流水线跳过图表并记录，不影响其余产物）：

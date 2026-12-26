@@ -14,3 +14,12 @@ mM,mm,,
 %,percent,,
 ppm,ppm,仅当字典确认按水密度等假设
 ppb,ppb,仅当字典确认
+mL/min,ml/min|ml min-1,,流速基准
+L/min,l/min|l min-1,,1 L/min = 1000 mL/min
+μL/min,ul/min|ul min-1,,1 μL/min = 0.001 mL/min
+s,s,,时间基准
+min,min,,1 min = 60 s
+h,h,,1 h = 3600 s
+CFU/L,cfu/l,,1 CFU/mL = 1000 CFU/L
+copies/L,copies/l,,1 copies/mL = 1000 copies/L
+IU/L,iu/l,,1 IU/mL = 1000 IU/L

@@ -1,9 +1,9 @@
 ---
 name: weekly-skill
-description: 科研数据清洗与质量报告 Skill（v3.1.0）。用于处理已发表聚合表的转录数据、数据字典、逐指标单位/QC 规则与清洗工单：修复文件级编码与单元格级乱码、缺失分型（不填补）、数值解析与单位别名/量纲换算、日期 ISO 化、近似主键去重与冲突、异常值三判据与决策、跨表主键对齐、多 sheet XLSX 逐表读取、工单指定交付文件/列解析、质量报告重算对账与可复现证据链。当任务涉及数据清洗、数据质量报告、缺失/异常/重复/单位/日期/编码故障处置、跨表一致性核对或 output_contract 交付时使用。
+description: 科研数据清洗与质量报告 Skill（v3.2.0）。用于处理已发表聚合表的转录数据、数据字典、逐指标单位/QC 规则与清洗工单：修复文件级编码与单元格级乱码、缺失分型（不填补）与自定义缺失码、数值解析与单位别名/量纲换算、日期 ISO 化、近似主键去重与冲突、异常值三判据与工单决策、跨表主键对齐与显式优先级、多 sheet XLSX 逐表读取、工单交付文件（CSV/TSV/XLSX/嵌套路径/语义列视图）、质量报告重算对账与可复现证据链。当任务涉及数据清洗、数据质量报告、缺失/异常/重复/单位/日期/编码故障处置、跨表一致性核对或 output_contract 交付时使用。
 ---
 
-# 科研数据清洗协议 v3.1.0（Scientific Data Cleaning, verifiable closed-loop）
+# 科研数据清洗协议 v3.2.0（Scientific Data Cleaning, verifiable closed-loop）
 
 本 Skill 安装在 `/skills/weekly-skill`。目标：在评测案例上交付**可复核、可复跑、可追溯**的清洗结果：清洗表 + 质量报告 + 逐字段规则/改动/异常/冲突明细 + 对账证据 + `result.json`（含 `output_contract` 全部字段）。
 
@@ -38,9 +38,9 @@ python /skills/weekly-skill/scripts/run_cleaning.py --auto /input \
   --workdir /app/work/run --out /app/output --strict
 ```
 
-- 支持输入：CSV/TSV（自动编码与分隔符探测）、XLSX（openpyxl；多 sheet 自动逐 sheet 建表，单 sheet 保持文件名）、SQLite（只读 `mode=ro`，自动取首表或按 `query`）。XLSX 依赖缺失时自动跳过并记 failure，其余表继续。
-- `--auto` 会自动：按字典小节/表名匹配字段单位与 QC 范围（多表同名字段可各自不同单位，写入 `table_fields`）；对多表共有的数值字段选 canonical 单位并自动补 `convert_to`；对多表共享 id 推断 `dedupe` 与 `cross_table`；扫描缺失码；写出 `workdir/auto_config.json`。
-- **工单指定交付文件/列**：从 task/workorder/字典文本中解析"输出/交付/生成/列："语境下明确写出的文件名与列清单，生成工单指定文件（如 `cleaned_data.csv`），核心产物（`result.json`/`quality_report.md` 等）直接确认存在；列名按规范化匹配（如 `conc_mgL` ↔ `conc__mg/L`），全部命中时输出列视图，部分命中回退整表并记缺失列，无法确定映射记入 `workorder_spec.json` 的 `unresolved`，不覆盖核心产物、不臆造内容。
+- 支持输入：CSV/TSV（自动编码与分隔符探测）、XLSX（openpyxl；多 sheet 自动逐 sheet 建表，单 sheet 保持文件名）、XLS（需 `xlrd`，缺失时记 failure）、SQLite（只读 `mode=ro`，自动取首表或按 `query`）。XLSX 依赖缺失时自动跳过并记 failure，其余表继续。
+- `--auto` 会自动：按字典小节/表名匹配字段单位与 QC 范围（多表同名字段可各自不同单位，写入 `table_fields`）；对多表共有的数值字段选 canonical 单位并自动补 `convert_to`；对多表共享 id 推断 `dedupe` 与 `cross_table`；扫描标准及字典/工单"缺失码"行中的自定义缺失码；解析工单明确的异常值删除/盖帽、去重保留首/末条与跨表优先级规则（写入配置并留 `basis_authorization`）；写出 `workdir/auto_config.json`。
+- **工单指定交付文件/列**：从 task/workorder/字典文本中解析"输出/交付/生成/列："语境下明确写出的文件名与列清单，生成工单指定文件；支持 CSV/TSV（真正制表符）/XLSX 导出与相对子目录路径（如 `results/cleaned_data.tsv`）；核心产物（`result.json`/`quality_report.md` 等）直接确认存在；列名按规范化匹配（如 `conc_mgL` ↔ `conc__mg/L`）并结合字典中文标签/单位生成语义别名（如 `样品编号`、`质量浓度`、`浓度(mg/L)`）；全部命中时输出列视图，部分命中回退整表并记缺失列，无法确定映射记入 `workorder_spec.json` 的 `unresolved`，不覆盖核心产物、不臆造内容；无 pandas 时 XLSX 导出记 `xlsx_export_unavailable`。
 - 运行后自动读取 `case.json` 的 `output_contract`，逐字段核对 `result.json`：已存在的记 `present`，按语义映射自动填充的记 `auto_filled`，无法确定的填 `null` 并记 `unresolved`（**不臆造内容**）；同时写 `output_contract_check.json`。
 - 若运行环境无 pandas：`--auto` 自动回退到 `scripts/minimal_run.py`（纯标准库，支持 CSV/TSV/SQLite，不含图表）。
 
@@ -50,13 +50,13 @@ python /skills/weekly-skill/scripts/run_cleaning.py --auto /input \
   `python scripts/run_cleaning.py /app/work/config.py --workdir /app/work/run --out /app/output --strict`
 - CONFIG 关键键：`case_id`、`inputs`（`path/kind/name/encoding/sep/query/sheet`）、`fields`、`table_fields`（逐表覆盖，深合并 `convert_to/outliers/missing_types`）、`missing_codes`、`dedupe`、`outliers`（每字段）、`cross_table`、`charts`、`workorder`、`workorder_outputs`（显式指定 `{file,source,columns}` 别名）、`workorder_spec`（工单自动解析结果）、`case_json`、`seed`。
 - 字段核心键：`kind`（id/number/text/date）、`unit`、`qc_min/qc_max`、`convert_to{unit,factor}`、`missing_codes/missing_types/missing_type`、`lod_value/lod_policy`、`date_formats`、`thousands/decimal_comma`、`outliers{methods,iqr_k,mad_threshold,decision,basis_authorization,basis}`、`basis`。
-- 跨表：`cross_table{enabled,keys,key_norm,remove_chars,field_map,canonical_units,compare_fields,basis}`；输出 `cross_table_report.json`、`cross_table_conflicts.csv`、`merged_master.csv`，并在质量报告写入"跨表主键对齐"小节。
+- 跨表：`cross_table{enabled,keys,key_norm,remove_chars,field_map,canonical_units,compare_fields,priority_tables,basis}`；输出 `cross_table_report.json`、`cross_table_conflicts.csv`、`merged_master.csv`，并在质量报告写入"跨表主键对齐"小节；`priority_tables` 来自工单显式优先级时，冲突记录的 canonical 值按优先级首选表取值并记 `priority_resolutions`。
 
 ### 2.3 自检（交付前必做）
 
 ```bash
 python /skills/weekly-skill/scripts/verify_evidence.py /app/output       # 复验 evidence_manifest.json 的 sha256/bytes
-python -m unittest discover -s /skills/weekly-skill/tests               # 40 项单测 + 金标准（当前版本）
+python -m unittest discover -s /skills/weekly-skill/tests               # 42 项单测 + 金标准（当前版本）
 ```
 
 ## 3. 字段级兜底规则速查
@@ -66,13 +66,13 @@ python -m unittest discover -s /skills/weekly-skill/tests               # 40 项
 | 编码/乱码 | 文件级探测后用该编码读；单元格级 `cp1252/latin-1→utf-8`（优先）、`→gb18030`（候选 CJK≥2）；零宽/NBSP/strip；原值 `<字段>__raw`、标记 `<字段>__repair_flag` |
 | 缺失 | 四类分型（录入缺失/低于检出限/未检测/不适用）只标注；`<字段>__missing_type`；空值与缺失码不参与统计；LOD 替代仅在 `lod_policy` 且工单授权时，逐行写 `__lod_limit` 与 change_log |
 | 数值 | 去空白、全角数字映射、千分位/逗号小数、`1.2e3`、`<0.05`（阈值另记）；解析失败不修；真值 0 保留 |
-| 单位 | 别名归一 + 字典规定换算；Decimal；`roundtrip_ok`；`<字段>__<目标单位>`；支持质量/摩尔浓度、质量/体积/长度、质量分数（%↔ppm↔ppb↔mg/kg）量纲内换算，跨量纲拒绝；未知单位跳过换算并标 uncertainty |
+| 单位 | 别名归一 + 字典规定换算；Decimal；`roundtrip_ok`；`<字段>__<目标单位>`；支持质量/摩尔浓度、质量、体积、长度、质量分数（%↔ppm↔ppb↔mg/kg）、时间（s/min/h）、流速（L/min↔mL/min↔μL/min）、计数浓度（CFU/mL↔CFU/L、copies/mL↔copies/L、IU/mL↔IU/L）量纲内换算，跨量纲与不同分析物拒绝；未知单位跳过换算并标 uncertainty |
 | 去重 | 键规范化后成组；`keep` 显式；冲突表 `conflicts.csv`（values_json/distinct_values_json/needs_review）；`dropped.csv` 记 duplicate_of 与 keep_rule |
 | 异常 | bounds+IQR+MAD 三判据；默认仅 flag；drop/winsorize 需授权，否则降级；`outliers.csv` 含 criterion/decision/rationale/basis |
 | 日期 | 字典 `date_formats` 优先，默认 `YYYY-MM-DD/YYYY/MM/DD/YYYY.MM.DD/YYYY年M月D日`；多格式解析出不同结果时判歧义，`<字段>__date_flag=date_ambiguous:...`，不猜；成功写 `<字段>__iso` |
 | 数据库 | SQLite 只读 URI `file://...?mode=ro`；显式 `query`；坏查询记 failures 继续其余表 |
-| 跨表 | 规范化主键注册；重数字段统一到 canonical unit（可用 `convert_to` 列或内置量纲倍率）；重叠字段比对输出 match/mismatch/partial_missing；不自动裁决跨表冲突，写 `cross_table_conflicts.csv` 待人工复核 |
-| 工单输出 | 只解析明确写出的交付文件名/列清单；核心产物确认存在；表名/单表/合并主表映射别名；列名规范化匹配，全部命中写列视图，否则回退整表并记缺失列；无法映射写 `workorder_spec.json` unresolved |
+| 跨表 | 规范化主键注册；重数字段统一到 canonical unit（可用 `convert_to` 列或内置量纲倍率）；重叠字段比对输出 match/mismatch/partial_missing；默认不自动裁决跨表冲突，写 `cross_table_conflicts.csv` 待人工复核；若工单明确优先级表，canonical 值按优先级首选表取值并在报告/冲突表记录 `priority_*` |
+| 工单输出 | 只解析明确写出的交付文件名/列清单；核心产物确认存在；表名/单表/合并主表映射别名；支持 CSV/TSV（真正制表符）/XLSX 导出、相对子目录、字典中文标签/单位语义列别名；列名规范化匹配，全部命中写列视图，否则回退整表并记缺失列；无法映射写 `workorder_spec.json` unresolved；无 pandas 时 XLSX 记 `xlsx_export_unavailable` |
 | 图表 | 仅当 `charts` 配置才画；数据取自清洗表；CJK 字体自动探测；记录 charts/<file> 与行数 |
 
 ## 4. 输出物（全部写入 `--out`，默认 `/app/output`；确定性产物可复跑）
@@ -96,7 +96,7 @@ python -m unittest discover -s /skills/weekly-skill/tests               # 40 项
 **`result.json` 最小骨架（无模板文件时按此逐字段填写；`output_contract` 声明的字段放顶层，一字不差）：**
 
 ```json
-{"case_id": "<case.json 的 case_id/id>", "skill_version": "3.1.0", "status": "success|partial",
+{"case_id": "<case.json 的 case_id/id>", "skill_version": "3.2.0", "status": "success|partial",
  "summary": {"rows_in": 0, "rows_out": 0, "missing_cells": 0, "parse_errors": 0, "outliers_flagged": 0,
              "duplicates_dropped": 0, "conflicts": 0, "text_repairs": 0, "cross_table_conflicts": 0, "cell_changes": 0},
  "artifacts": {"cleaned_table": ["cleaned_<表名>.csv"], "quality_report": "quality_report.md",
@@ -119,7 +119,7 @@ python -m unittest discover -s /skills/weekly-skill/tests               # 40 项
 | drop/winsorize 无工单授权 | 自动降级为 `flag` 并记 warning |
 | 日期歧义 | 不猜，标 `date_ambiguous`，保留原值 |
 | `output_contract` 字段无法映射 | 写 `null`，记入 `unresolved` 与 `output_contract_check.json`，不编造 |
-| 工单指定文件/列无法映射 | 写 `workorder_spec.json` 的 `unresolved`（列缺失/多表歧义/核心产物未生成），不臆造内容、不覆盖核心产物 |
+| 工单指定文件/列无法映射 | 写 `workorder_spec.json` 的 `unresolved`（列缺失/多表歧义/核心产物未生成/XLSX 环境不可用），不臆造内容、不覆盖核心产物 |
 | PDF 无文本层等无法读取的材料 | 记 `failures`/uncertainty，不凭猜测填写数值 |
 | 权限/路径问题 | 记录错误并诚实失败，不做静默降级或覆盖源文件 |
 
@@ -131,11 +131,11 @@ python -m unittest discover -s /skills/weekly-skill/tests               # 40 项
 
 ## 7. 配套资源与命令
 
-- `scripts/run_cleaning.py`（主流水线 v3.1）、`scripts/units.py`（单位别名/量纲换算）、`scripts/workorder_spec.py`（工单输出文件/列解析与别名生成）、`scripts/suggest_config.py`（`--case-dir` 自动配置）、`scripts/minimal_run.py`（纯标准库回退）、`scripts/verify_evidence.py`（证据复验）。
+- `scripts/run_cleaning.py`（主流水线 v3.2）、`scripts/units.py`（单位别名/量纲换算）、`scripts/workorder_spec.py`（工单输出文件/列解析与别名/格式生成）、`scripts/suggest_config.py`（`--case-dir` 自动配置与工单规则提取）、`scripts/minimal_run.py`（纯标准库回退）、`scripts/verify_evidence.py`（证据复验）。
 - `reference/`：`missing_value_codes.md`、`unit_conversions.md`、`unit_aliases.csv`、`outlier_rules.md`、`date_rules.md`、`encoding_repair.md`、`chart_stat_rules.md`。
 - `templates/`：`quality_report.md`、`result.json`、`uncertainty_register.csv`、`data_dictionary_template.md`。
 - `examples/`：`synthetic_dirty.csv`、`synthetic_dictionary.md`、`config_example.py`、`example_invocation.md`、`sample_output/`（合成示例输出，供格式参照；非官方数据）。
-- `tests/`：40 项 unittest（`test_pipeline.py` 26 + `test_v3.py` 14）+ `gold/` 金标准哈希；`benchmark/` 合成对照（基线 vs Skill）。
+- `tests/`：42 项 unittest（`test_pipeline.py` 26 + `test_v3.py` 16）+ `gold/` 金标准哈希；`benchmark/` 合成对照（基线 vs Skill）。
 - 公开仓库：https://github.com/8731030lu/scientific-data-cleaning-skill
 
 > 若评估环境只注入本 SKILL.md 文本、没有脚本目录：直接按第 1 节十条与第 3 节速查人工执行，同样在 `/app/output` 产出清洗表、`report.json` 等契约文件、改动记录与质量报告；保持"不填补、不推断总体、有改动必记录、报告数字与表一致"。

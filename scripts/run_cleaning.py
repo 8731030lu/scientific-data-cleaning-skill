@@ -46,7 +46,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation, getcontext
 from pathlib import Path
 
-SKILL_VERSION = "3.1.0"
+SKILL_VERSION = "3.2.0"
 getcontext().prec = 28
 
 LOG_LINES = []
@@ -1208,9 +1208,10 @@ def run(cfg: dict, workdir: Path, strict: bool = False, out_dir=None) -> int:
     if cfg.get("workorder_spec") or cfg.get("workorder_outputs"):
         try:
             import workorder_spec
+            alias_map = workorder_spec.build_field_aliases(fields, cfg.get("table_fields"))
             wo_res = workorder_spec.apply_workorder_outputs(
                 out, cfg.get("workorder_spec"), list(all_metrics["tables"].keys()),
-                SKILL_VERSION, explicit=cfg.get("workorder_outputs"))
+                SKILL_VERSION, explicit=cfg.get("workorder_outputs"), field_aliases=alias_map)
             if wo_res:
                 _update_result_json_workorder(out)
                 log(f"工单输出: requested={len(wo_res.get('requested', []))} "
@@ -1305,6 +1306,7 @@ def _cross_table_align(out: Path, cfg: dict, fields: dict, table_names: list):
     key_flags = ccfg.get("key_norm", ["strip", "casefold", "fullwidth", "units"])
     canon_units = dict(ccfg.get("canonical_units") or {})
     field_map = ccfg.get("field_map") or {}
+    priority_tables = [str(x) for x in (ccfg.get("priority_tables") or [])]
 
     frames, headers, key_maps, table_info = {}, {}, {}, {}
     for tname in table_names:
@@ -1380,6 +1382,7 @@ def _cross_table_align(out: Path, cfg: dict, fields: dict, table_names: list):
     comparisons = {f: {"match": 0, "mismatch": 0, "partial_missing": 0} for f in compare_fields}
     conflict_rows, merged_rows, merged_cols = [], [], []
     per_table_fields = [(t, f) for t in table_names for f in compare_fields if f in headers.get(t, set())]
+    priority_resolutions = 0
 
     for k in all_keys:
         present = presence[k]
@@ -1391,6 +1394,9 @@ def _cross_table_align(out: Path, cfg: dict, fields: dict, table_names: list):
                 if v is not None and str(v) != "":
                     vals[t] = str(v)
             distinct = sorted(set(vals.values()))
+            chosen_table = None
+            canonical_val = "|".join(distinct) if distinct else ""
+            resolved = "yes"
             if len(present) < 2:
                 status = "single_table"
             elif len(distinct) == 0:
@@ -1405,6 +1411,14 @@ def _cross_table_align(out: Path, cfg: dict, fields: dict, table_names: list):
             else:
                 status = "mismatch"
                 comparisons[fname]["mismatch"] += 1
+                if priority_tables:
+                    for pt in priority_tables:
+                        if pt in vals:
+                            chosen_table = pt
+                            canonical_val = vals[pt]
+                            priority_resolutions += 1
+                            resolved = "no"
+                            break
                 conflict_rows.append({
                     "key": k, "field": fname,
                     "values_json": json.dumps({t: key_maps[t][k]["values"].get(fname, "") for t in present},
@@ -1412,11 +1426,15 @@ def _cross_table_align(out: Path, cfg: dict, fields: dict, table_names: list):
                     "distinct_values_json": json.dumps(distinct, ensure_ascii=False),
                     "table_rows_json": json.dumps({t: key_maps[t][k]["row_ref"] for t in present},
                                                   ensure_ascii=False, sort_keys=True),
-                    "status": "mismatch", "needs_review": "yes",
+                    "status": "mismatch", "needs_review": resolved,
+                    "priority_table": chosen_table or "",
+                    "priority_value": canonical_val if chosen_table else "",
                     "basis": ccfg.get("basis", "cross_table alignment"),
                 })
-            row_out[f"{fname}__canonical"] = ("|".join(distinct) if distinct else "")
+            row_out[f"{fname}__canonical"] = canonical_val
             row_out[f"{fname}__status"] = status
+            if priority_tables:
+                row_out[f"{fname}__resolved_by"] = chosen_table or ""
             for t in table_names:
                 if (t, fname) in per_table_fields:
                     row_out[f"{t}.{fname}"] = key_maps.get(t, {}).get(k, {}).get("values", {}).get(fname, "")
@@ -1425,6 +1443,8 @@ def _cross_table_align(out: Path, cfg: dict, fields: dict, table_names: list):
     merged_cols = ["key", "present_in", "n_tables"]
     for fname in compare_fields:
         merged_cols += [f"{fname}__canonical", f"{fname}__status"]
+        if priority_tables:
+            merged_cols.append(f"{fname}__resolved_by")
     merged_cols += [f"{t}.{fname}" for t, fname in per_table_fields]
 
     report = {
@@ -1441,15 +1461,19 @@ def _cross_table_align(out: Path, cfg: dict, fields: dict, table_names: list):
         "canonical_units": {f: canonical_unit(u) for f, u in canon_units.items()},
         "comparisons": comparisons,
         "conflicts_total": len(conflict_rows),
+        "priority_tables": priority_tables,
+        "priority_resolutions": priority_resolutions,
         "merged_rows": len(merged_rows),
         "unit_harmonization": unit_notes,
         "basis": ccfg.get("basis", ""),
     }
     (out / "cross_table_report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
-    _write_csv(out / "cross_table_conflicts.csv",
-               ["key", "field", "values_json", "distinct_values_json", "table_rows_json", "status", "needs_review", "basis"],
-               conflict_rows)
+    conflict_cols = ["key", "field", "values_json", "distinct_values_json", "table_rows_json",
+                     "status", "needs_review", "basis"]
+    if priority_tables:
+        conflict_cols += ["priority_table", "priority_value"]
+    _write_csv(out / "cross_table_conflicts.csv", conflict_cols, conflict_rows)
     _write_csv(out / "merged_master.csv", merged_cols, merged_rows)
     log(f"跨表对齐: keys={len(all_keys)} multi={report['keys_in_multiple_tables']} conflicts={len(conflict_rows)}")
     return report
@@ -1795,7 +1819,9 @@ def _guess_contract_value(key, hint, out, result, skill_version):
     # 契约字段名/描述直接点名已存在的输出文件时优先返回该文件
     if (out / key).is_file():
         return key
-    for fn in re.findall(r"[\w.\-\u4e00-\u9fff]+\.(?:csv|tsv|json|md|txt)", str(hint or "")):
+    for fn in re.findall(r"[\w.\-\u4e00-\u9fff]+(?:/[\w.\-\u4e00-\u9fff]+)*\.(?:csv|tsv|json|md|txt|xlsx)",
+                         str(hint or ""), re.I):
+        fn = fn.lstrip("/")
         if (out / fn).is_file():
             return fn
     if has("workorder", "工单"):
@@ -2177,7 +2203,7 @@ def _write_empty_outputs(out: Path, case_id, failures, warnings):
 # ============================================================ CLI
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="配置驱动的科研数据清洗流水线 (Skill v3.1.0)")
+    ap = argparse.ArgumentParser(description="配置驱动的科研数据清洗流水线 (Skill v3.2.0)")
     ap.add_argument("config", nargs="?", help="定义 CONFIG 的 .py 文件")
     ap.add_argument("--auto", metavar="CASE_DIR", default=None,
                     help="一键模式：扫描 case 目录（case.json/字典/工单/数据表），自动推断配置并运行")

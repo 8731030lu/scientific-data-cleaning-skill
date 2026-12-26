@@ -35,6 +35,123 @@ COL_LIST_LINE_RE = re.compile(
 RANGE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:-|–|—|~|～|到|至)\s*(\d+(?:\.\d+)?)")
 CONVERT_RE = re.compile(r"(?:换算为|换算成|转换为|转成|convert(?:ed)?\s+to)\s*[:：]?\s*([A-Za-zμµ%/°℃]+(?:\s*/\s*[A-Za-z]+)?)")
 MISSING_TOKENS = ["-9999", "-999", "<LOD", "<LOQ", "<DL", "N/A", "NA", "NULL", "null", "None", "ND", "未检出", "低于检出限", "BDL"]
+MISSING_HEAD_RE = re.compile(
+    r"(缺失码|缺失值|缺失标记|缺失编码|missing\s+codes?|missing\s+values?|null\s+codes?)", re.I)
+
+
+def _dictionary_label(col, ln):
+    """从字典定义行 `col: 中文标签；...` 提取短标签（用于工单语义列别名）。"""
+    pat = rf"^\s*[-*]?\s*[`'\"“”]?{re.escape(str(col))}[`'\"“”]?\s*[:：]\s*(.+)"
+    m = re.match(pat, ln, re.I)
+    if not m:
+        return None
+    rest = m.group(1).strip()
+    seg = re.split(r"[；;，,。.(（]", rest)[0].strip().strip("`'\"“”")
+    if not seg or len(seg) > 24 or seg.lower() == str(col).lower():
+        return None
+    if any(w in seg for w in ("单位", "范围", "QC", "换算", "缺失", "说明", "注释")):
+        return None
+    return seg
+
+
+def extract_missing_codes(sources, existing=None):
+    """从字典/工单"缺失码/缺失值/missing codes"行动态提取自定义缺失码（保守过滤说明词）。"""
+    out = []
+    existing = set(existing or [])
+    stop = {"etc", "等", "等等", "such", "as", "包括", "如", "例如", "missing", "code", "codes",
+            "value", "values", "null", "nan", "记录为", "统一记为"}
+    for label, lines in sources or []:
+        for raw in lines or []:
+            ln = str(raw)
+            if not MISSING_HEAD_RE.search(ln):
+                continue
+            m = re.search(r"[:：]\s*(.+)$", ln)
+            rest = m.group(1) if m else MISSING_HEAD_RE.split(ln, maxsplit=1)[-1]
+            rest = re.split(r"[。\n]", rest)[0]
+            rest = re.sub(r"[（(][^）)]*[）)]", " ", rest)
+            parts = re.split(r"[,，、;；|\t]+|\s{2,}", rest)
+            expanded = []
+            for p in parts:
+                p = p.strip()
+                if not p:
+                    continue
+                if " " in p and not re.search(r"[\u4e00-\u9fff]", p):
+                    expanded.extend(p.split())
+                else:
+                    expanded.append(p)
+            for tok in expanded:
+                t = tok.strip().strip("`'\"“”‘’[]{}").strip()
+                t = t.strip("。；;，,.")
+                if not t or len(t) > 16:
+                    continue
+                low = t.lower()
+                if low in stop or t in stop or t in existing or t in out:
+                    continue
+                if re.search(r"[\u4e00-\u9fff]", t):
+                    if len(t) > 3:
+                        continue
+                    if any(w in t for w in ("包括", "例如", "以及", "统一", "记为", "默认", "详见", "参见", "见表")):
+                        continue
+                ok = (re.match(r"^[<>]?=?-?\d+(?:\.\d+)?$", t) or
+                      re.match(r"^[A-Za-z<>][A-Za-z0-9_.<>=-]{0,11}$", t) or
+                      t in ("—", "–", "-", "--", "/", "?", "*", "#", ".", "—") or
+                      (re.search(r"[\u4e00-\u9fff]", t) and len(t) <= 3))
+                if ok:
+                    out.append(t)
+    return out
+
+
+def extract_workorder_rules(sources, numeric_fields, table_names):
+    """解析工单中的明确规则：异常值决策、去重保留策略、跨表优先级。"""
+    rules = {"outlier": {}, "dedupe_keep": None, "dedupe_basis": "", "priority_tables": []}
+    numeric_fields = [str(x) for x in (numeric_fields or [])]
+    for label, lines in sources or []:
+        for idx, raw in enumerate(lines or [], 1):
+            line = str(raw).strip()
+            if not line:
+                continue
+            basis = f"{label}:L{idx}: {line[:160]}"
+            if any(w in line.lower() for w in ("异常", "离群", "outlier", "winsor", "盖帽", "截尾", "缩尾", "clip")):
+                neg = re.search(
+                    r"(只|仅)\s*标记|仅\s*flag|flag\s*only|only\s+flag|不删除|不剔除|不盖帽|不缩尾|不修改|不处理|"
+                    r"do\s+not\s+(delete|remove|clip|winsor)|not\s+(delete|remove|clip)", line, re.I)
+                if not neg:
+                    dec = None
+                    if re.search(r"(盖帽|截尾|缩尾|winsor\w*|clip|capping)", line, re.I):
+                        dec = "winsorize"
+                    elif re.search(r"(删除|剔除|丢弃|移除|去除|drop|remove|delete|exclude)", line, re.I):
+                        dec = "drop"
+                    if dec in ("drop", "winsorize"):
+                        targets = []
+                        for fn in numeric_fields:
+                            if re.search(rf"(?<![\w]){re.escape(fn)}(?![\w])", line, re.I):
+                                targets.append(fn)
+                        targets = targets or list(numeric_fields)
+                        for fn in targets:
+                            rules["outlier"][fn] = {"decision": dec, "basis": basis}
+            if re.search(r"(去重|重复|duplicate|dedup|unique|主键)", line, re.I):
+                if re.search(r"(保留|keep|留存)[^。\n]{0,16}(最后|末条|末行|最后一条|last|后出现)|"
+                             r"(最后|末条|末行|last)[^。\n]{0,12}(记录|行|一条|record|row)", line, re.I):
+                    rules["dedupe_keep"] = "last"
+                    rules["dedupe_basis"] = basis
+                elif re.search(r"(保留|keep|留存)[^。\n]{0,16}(第一|首条|首行|最先|先出现|first)|"
+                               r"(第一|首条|首行|first)[^。\n]{0,12}(记录|行|一条|record|row)", line, re.I):
+                    rules["dedupe_keep"] = "first"
+                    rules["dedupe_basis"] = basis
+                elif re.search(r"(最完整|most_complete)", line, re.I):
+                    rules["dedupe_keep"] = "most_complete"
+                    rules["dedupe_basis"] = basis
+            if re.search(r"(优先|priority|prefer|以.*为准)", line, re.I):
+                mentioned = []
+                for t in sorted([str(x) for x in (table_names or [])], key=len, reverse=True):
+                    if t and re.search(rf"(?<![\w]){re.escape(t)}(?![\w])", line):
+                        if t not in mentioned:
+                            mentioned.append(t)
+                if len(mentioned) >= 2:
+                    mentioned.sort(key=lambda t: line.find(t))
+                    rules["priority_tables"] = mentioned
+                    rules["priority_basis"] = basis
+    return rules
 DATA_SUFFIXES = {".csv", ".tsv", ".xlsx", ".xls", ".db", ".sqlite", ".sqlite3"}
 TEXT_SUFFIXES = {".md", ".txt", ".json", ".yaml", ".yml"}
 IGNORE_DIRS = {"_auto_work", "__pycache__", ".git", "out", "output", "charts"}
@@ -107,6 +224,15 @@ def suggest_fields(header, data, dict_sources, single_source_label=False, table_
                     kind = "number"
                     break
         basis_lines = [f"{lab}: {ln[:120]}" for _, _, ln, lab, _ in hit_lines[:12]]
+        aliases = []
+        for _, _, ln, _, _ in hit_lines:
+            lb = _dictionary_label(col, ln)
+            if lb and lb not in aliases:
+                aliases.append(lb)
+                if lb.endswith("浓度") and len(lb) > 2:
+                    short = lb[-2:]
+                    if short not in aliases:
+                        aliases.append(short)
         fc = {"kind": kind}
         if kind == "id":
             fc["id_field"] = True
@@ -145,6 +271,8 @@ def suggest_fields(header, data, dict_sources, single_source_label=False, table_
                 basis_lines.append(f"{conv_found[1]}(convert_to): {conv_found[2]}  # TODO 人工核对因子/方向")
             fc["outliers"] = {"methods": ["bounds", "iqr", "mad"], "decision": "flag"}
         fc["basis"] = " | ".join(basis_lines) if basis_lines else "未在字典中找到该列，按表头启发式推断（TODO 人工核对）"
+        if aliases:
+            fc["aliases"] = aliases
         if not basis_lines:
             warnings.append(f"列 {col} 未在字典中找到对应行")
         fields[col] = fc
@@ -166,6 +294,9 @@ def suggest(csv_path: Path, dict_path: Path = None, case_id: str = None):
         text = "\n".join(lines)
         for tok in MISSING_TOKENS:
             if tok in text and tok not in missing:
+                missing.append(tok)
+        for tok in extract_missing_codes([(dict_path.name, lines)], missing):
+            if tok not in missing:
                 missing.append(tok)
     cfg = {
         "case_id": case_id or csv_path.stem,
@@ -415,6 +546,27 @@ def suggest_from_case_dir(case_dir: Path):
 
     tables = [spec["name"] for spec, _, _ in previews]
 
+    # 工单明确规则提取（异常值决策/去重保留/跨表优先级）
+    numeric_fields = sorted({fn for fn, fc in all_fields.items()
+                             if isinstance(fc, dict) and fc.get("kind") == "number" and
+                             any(fn in headers[t] for t in tables)})
+    rule_info = extract_workorder_rules(wo_sources, numeric_fields, tables)
+    for fn, rule in rule_info["outlier"].items():
+        fc = all_fields.get(fn)
+        if not isinstance(fc, dict):
+            continue
+        o = dict(fc.get("outliers") or {"methods": ["bounds", "iqr", "mad"], "decision": "flag"})
+        o["decision"] = rule["decision"]
+        o["basis_authorization"] = rule["basis"]
+        fc["outliers"] = o
+        fc["basis"] = (str(fc.get("basis", "")) +
+                       f" | auto 工单规则(outliers={rule['decision']}): {rule['basis']}").strip(" |")
+        for t in tables:
+            tf = table_fields.get(t, {}).get(fn)
+            if isinstance(tf, dict) and isinstance(tf.get("outliers"), dict):
+                tf["outliers"]["decision"] = rule["decision"]
+                tf["outliers"]["basis_authorization"] = rule["basis"]
+
     def effective_fields(tname):
         merged = {fn: (dict(fc) if isinstance(fc, dict) else fc) for fn, fc in all_fields.items()}
         ov = table_fields.get(tname, {})
@@ -487,6 +639,26 @@ def suggest_from_case_dir(case_dir: Path):
             "keep": "most_complete",
             "basis": "auto: 多表共享 id 字段，近似键规范化后成组去重（保留最完整行）",
         }
+    if rule_info.get("dedupe_keep"):
+        if dedupe:
+            dedupe["keep"] = rule_info["dedupe_keep"]
+            dedupe["basis"] = (str(dedupe.get("basis", "")) +
+                               f" | 工单去重规则: {rule_info['dedupe_basis']}").strip(" |")
+        else:
+            id_keys = []
+            for fn, fc in sorted(all_fields.items()):
+                if not isinstance(fc, dict) or not (fc.get("id_field") or fc.get("kind") == "id"):
+                    continue
+                if all(fn in headers[t] for t in tables):
+                    id_keys.append(fn)
+            if id_keys:
+                dedupe = {
+                    "keys": [id_keys[0]],
+                    "key_norm": ["strip", "casefold", "fullwidth", "units"],
+                    "remove_chars": [" ", "-", "_"],
+                    "keep": rule_info["dedupe_keep"],
+                    "basis": f"auto: 工单去重规则: {rule_info['dedupe_basis']}",
+                }
 
     # ---- 文本/字典缺失码
     full_text = []
@@ -498,6 +670,9 @@ def suggest_from_case_dir(case_dir: Path):
     missing = [""]
     for tok in MISSING_TOKENS:
         if tok in text_all and tok not in missing:
+            missing.append(tok)
+    for tok in extract_missing_codes(wo_sources, missing):
+        if tok not in missing:
             missing.append(tok)
 
     tables = [spec["name"] for spec, _, _ in previews]
@@ -516,6 +691,9 @@ def suggest_from_case_dir(case_dir: Path):
             "compare_fields": compare_fields,
             "basis": "auto: 多表共享主键字段，核对重叠字段一致性并输出合并主表",
         }
+        if rule_info.get("priority_tables"):
+            cross_table["priority_tables"] = list(rule_info["priority_tables"])
+            cross_table["priority_basis"] = rule_info.get("priority_basis", "")
 
     cfg = {
         "case_id": case_id,

@@ -120,6 +120,11 @@ class TestTextAndUnits(Base):
         self.assertEqual(rc.unit_conversion_factor("mm", "cm"), Decimal("0.1"))
         self.assertEqual(rc.unit_conversion_factor("%", "ppm"), Decimal("10000"))
         self.assertIsNone(rc.unit_conversion_factor("mg/L", "mg/kg"))  # 不同量纲拒绝换算
+        self.assertEqual(rc.unit_conversion_factor("mL/min", "L/min"), Decimal("0.001"))
+        self.assertEqual(rc.unit_conversion_factor("h", "min"), Decimal("60"))
+        self.assertEqual(rc.unit_conversion_factor("CFU/mL", "CFU/L"), Decimal("1000"))
+        self.assertEqual(rc.unit_conversion_factor("copies/mL", "copies/L"), Decimal("1000"))
+        self.assertIsNone(rc.unit_conversion_factor("CFU/mL", "copies/mL"))  # 不同分析物拒绝换算
 
     def test_key_norm_units_groups_spellings(self):
         flags = ["strip", "casefold", "fullwidth", "units"]
@@ -531,6 +536,141 @@ note: 备注
         self.assertEqual(t2["S2"]["conc__mg/L"], "3.5")
         self.assertTrue(read_json(out / "report_reconciliation.json")["all_match"])
         self.assertTrue(verify_evidence.verify(out)["all_ok"])
+
+    def test_v32_workorder_formats_aliases_and_custom_missing(self):
+        case = self.tmp / "wo32"
+        case.mkdir()
+        write_text(case / "dictionary.md", """# 数据字典
+缺失码: -99、缺测、—, <LOD
+## raw 数据字典
+sample_id: 样品编号
+conc: 质量浓度；单位 mg/L；QC 范围 0-100 mg/L；换算为 mg/L
+note: 备注
+""")
+        write_text(case / "raw.csv",
+                   "sample_id,conc,note\nS-01,2.5,ok\nS-02,-99,m1\nS-03,缺测,m2\nS-04,—,m3\nS-05,<LOD,low\n")
+        write_text(case / "workorder.md", """# 清洗工单
+## 输出要求
+- 输出清洗后的主表：`results/cleaned_data.tsv`
+- 输出列：sample_id, 浓度(mg/L), note
+- 另存 Excel：`cleaned_data.xlsx`
+- 另存中文标签列：`cleaned_zh.csv`
+- columns: 样品编号, 质量浓度, 备注
+- 质量报告：`quality_report.md`
+""")
+        (case / "case.json").write_bytes(json.dumps({
+            "case_id": "wo32-demo",
+            "output_contract": {
+                "cleaned_data": "清洗主表 results/cleaned_data.tsv",
+                "note": "无法映射字段",
+            },
+        }, ensure_ascii=False).encode("utf-8-sig"))
+        wk, out = self.tmp / "wo32_wk", self.tmp / "wo32_out"
+        code = rc.main(["--auto", str(case), "--workdir", str(wk), "--out", str(out), "--strict"])
+        self.assertEqual(code, 0)
+        cfg = read_json(wk / "auto_config.json")
+        for tok in ("-99", "缺测", "—"):
+            self.assertIn(tok, cfg["missing_codes"])
+        ws = read_json(out / "workorder_spec.json")
+        self.assertEqual(ws["requested"], ["results/cleaned_data.tsv", "cleaned_data.xlsx",
+                                           "cleaned_zh.csv", "quality_report.md"])
+        sat = {s["file"]: s for s in ws["satisfied"]}
+        self.assertEqual(sat["results/cleaned_data.tsv"]["action"], "alias_with_columns")
+        self.assertEqual(sat["cleaned_data.xlsx"]["action"], "alias_full")
+        self.assertEqual(sat["cleaned_zh.csv"]["action"], "alias_with_columns")
+        # 嵌套路径 + 真正 TSV（制表符）+ 中文标签列别名
+        with open(out / "results" / "cleaned_data.tsv", newline="", encoding="utf-8") as f:
+            rd = csv.reader(f, delimiter="\t")
+            header_tsv = next(rd)
+            rows_tsv = list(rd)
+        self.assertEqual(header_tsv, ["sample_id", "浓度(mg/L)", "note"])
+        self.assertEqual(len(rows_tsv), 5)
+        self.assertEqual(rows_tsv[0][1], "2.5")
+        self.assertEqual(rows_tsv[1][1], "")
+        self.assertEqual(rows_tsv[2][1], "")
+        self.assertEqual(rows_tsv[3][1], "")
+        with open(out / "cleaned_zh.csv", newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            self.assertEqual(reader.fieldnames, ["样品编号", "质量浓度", "备注"])
+            zh_rows = list(reader)
+        self.assertEqual(zh_rows[0]["样品编号"], "S-01")
+        self.assertEqual(zh_rows[0]["质量浓度"], "2.5")
+        # .xlsx 别名导出
+        from openpyxl import load_workbook
+        wb = load_workbook(out / "cleaned_data.xlsx", read_only=True)
+        vals = list(wb.active.iter_rows(values_only=True))
+        wb.close()
+        self.assertEqual(len(vals), 6)
+        self.assertIn("sample_id", vals[0])
+        self.assertIn("conc__mg/L", vals[0])
+        m = read_json(out / "report_metrics.json")
+        self.assertEqual(m["summary"]["parse_errors"], 0)
+        self.assertEqual(m["tables"]["raw"]["fields"]["conc"]["stats"]["n_valid"], 1)
+        res = read_json(out / "result.json")
+        self.assertEqual(res["case_id"], "wo32-demo")
+        self.assertEqual(res["cleaned_data"], "results/cleaned_data.tsv")
+        self.assertEqual(res["output_contract"]["unresolved"], ["note"])
+        self.assertTrue(verify_evidence.verify(out)["all_ok"])
+        # 标准库回退：TSV/嵌套路径/中文别名可用；xlsx 无 pandas 时显式 unresolved
+        out_s = self.tmp / "wo32_out_S"
+        cp = subprocess.run([sys.executable, "-S", str(ROOT / "scripts" / "minimal_run.py"),
+                             "--auto", str(case), "--workdir", str(self.tmp / "wo32_wk_S"),
+                             "--out", str(out_s), "--strict"],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        self.assertEqual(cp.returncode, 0, cp.stdout[-1500:] + cp.stderr[-1500:])
+        self.assertTrue((out_s / "results" / "cleaned_data.tsv").exists())
+        ws_s = read_json(out_s / "workorder_spec.json")
+        uns = {u["file"]: u["reason"] for u in ws_s["unresolved"]}
+        self.assertEqual(uns.get("cleaned_data.xlsx"), "xlsx_export_unavailable")
+
+    def test_v32_workorder_rules_and_cross_table_priority(self):
+        case = self.tmp / "rules32"
+        case.mkdir()
+        write_text(case / "dictionary.md", """# 数据字典
+缺失码: -99
+## table_a 数据字典
+sample_id: 样品编号
+conc: 质量浓度；单位 mg/L；QC 范围 0-100 mg/L
+## table_b 数据字典
+sample_id: 样品编号
+conc: 质量浓度；单位 mg/L；QC 范围 0-100 mg/L
+""")
+        write_text(case / "table_a.csv", "sample_id,conc\nA1,10\nA1,12\nA2,999\n")
+        write_text(case / "table_b.csv", "sample_id,conc\nA1,11\nA2,10\n")
+        write_text(case / "workorder.md", """# 清洗工单
+## 规则
+- 异常值删除（conc），判定依据 QC 范围。
+- 重复记录保留最后一条。
+- 跨表冲突以 table_a 为准，优先级 table_a > table_b。
+""")
+        wk, out = self.tmp / "rules32_wk", self.tmp / "rules32_out"
+        code = rc.main(["--auto", str(case), "--workdir", str(wk), "--out", str(out), "--strict"])
+        self.assertEqual(code, 0)
+        cfg = read_json(wk / "auto_config.json")
+        self.assertEqual(cfg["fields"]["conc"]["outliers"]["decision"], "drop")
+        self.assertTrue(cfg["fields"]["conc"]["outliers"].get("basis_authorization"))
+        self.assertEqual(cfg["dedupe"]["keep"], "last")
+        self.assertEqual(cfg["cross_table"]["priority_tables"], ["table_a", "table_b"])
+        with open(out / "outliers.csv", newline="", encoding="utf-8") as f:
+            outl = list(csv.DictReader(f))
+        self.assertTrue(any(r["decision"] == "drop" and r["raw_value"] == "999" for r in outl))
+        with open(out / "cleaned_table_a.csv", newline="", encoding="utf-8") as f:
+            ta = {r["sample_id"]: r for r in csv.DictReader(f)}
+        self.assertEqual(ta["A1"]["conc__clean"], "12")
+        self.assertNotIn("A2", ta)
+        ct = read_json(out / "cross_table_report.json")
+        self.assertEqual(ct["conflicts_total"], 1)
+        self.assertEqual(ct["priority_resolutions"], 1)
+        self.assertEqual(ct["priority_tables"], ["table_a", "table_b"])
+        with open(out / "merged_master.csv", newline="", encoding="utf-8") as f:
+            merged = {(r["key"] or "").lower(): r for r in csv.DictReader(f)}
+        self.assertEqual(merged["a1"]["conc__canonical"], "12")
+        self.assertEqual(merged["a1"]["conc__resolved_by"], "table_a")
+        with open(out / "cross_table_conflicts.csv", newline="", encoding="utf-8") as f:
+            conf = list(csv.DictReader(f))
+        self.assertEqual(len(conf), 1)
+        self.assertEqual(conf[0]["needs_review"], "no")
+        self.assertEqual(conf[0]["priority_table"], "table_a")
 
     def test_embedded_dictionary_and_required_outputs_id_fallback(self):
         case = self.tmp / "emb"

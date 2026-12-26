@@ -7,9 +7,10 @@ from decimal import Decimal
 
 CANONICAL_UNITS = [
     "mg/L", "μg/mL", "g/L", "ng/mL", "μg/L", "ng/L", "mg/mL", "mg/kg", "μg/kg",
-    "%", "°C", "ppm", "ppb", "nm", "μm", "mm", "cm", "mL", "μL", "L", "mg", "μg",
+    "%", "°C", "ppm", "ppb", "nm", "μm", "mm", "cm", "m", "mL", "μL", "L", "mg", "μg",
     "g", "kg", "mM", "μM", "mol/L", "mmol/L", "μmol/L",
-    "CFU/mL", "copies/mL", "IU/mL", "mL/min", "L/min",
+    "CFU/mL", "CFU/L", "copies/mL", "copies/L", "IU/mL", "IU/L",
+    "mL/min", "L/min", "μL/min", "s", "min", "h",
 ]
 
 # 质量浓度统一到 mg/L 的倍率（保持向后兼容；跨表单位统一/换算因子使用）
@@ -32,6 +33,11 @@ UNIT_DIMENSIONS = {
         "%": "0.01", "ppm": "0.000001", "ppb": "0.000000001",
         "mg/kg": "0.000001", "μg/kg": "0.000000001",
     },
+    "time": {"h": "3600", "min": "60", "s": "1"},
+    "flow_rate": {"L/min": "1", "mL/min": "0.001", "μL/min": "0.000001"},
+    "cfu_concentration": {"CFU/mL": "1", "CFU/L": "0.001"},
+    "copies_concentration": {"copies/mL": "1", "copies/L": "0.001"},
+    "iu_concentration": {"IU/mL": "1", "IU/L": "0.001"},
 }
 _UNIT_DIM = {}
 for _dim, _tab in UNIT_DIMENSIONS.items():

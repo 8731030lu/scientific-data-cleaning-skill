@@ -1,5 +1,17 @@
 # 变更日志（CHANGELOG）
 
+## v3.2.0 — 2026-12-26（交付格式/工单规则/缺失码/量纲补全，未提交）
+
+在 v3.1.0 平台评分 77/100（attempt 181032，较此前 74 提升 3 分，仍无案例级分项反馈）后，按代码审计的静默缺口做定向加固：
+- **工单交付格式补全**：`workorder_spec.py` 支持 `.tsv` 真正制表符输出（修复此前 CSV 内容写入 .tsv 的问题）、`.xlsx` 别名导出（延迟导入 pandas+openpyxl；无 pandas 标准库回退记 `xlsx_export_unavailable`）、保留相对子目录路径（如 `results/cleaned_data.tsv`，拒绝 `..`/绝对路径）、列清单解析保留单位括注（`浓度(mg/L)`）并排除误捕获的文件名 token。
+- **语义列别名**：字典定义行提取中文短标签（如 `样品编号`/`质量浓度`/`备注`，并生成“浓度”后缀别名），`build_field_aliases()` 结合字段单位/`convert_to` 将标签、`标签+单位`、`标签(单位)` 映射到 `字段__clean/__num/__<单位>` 候选列；多字段同名别名按歧义丢弃；`apply_workorder_outputs` 支持别名解析。
+- **自定义缺失码**：`suggest_config.py` 从字典/工单“缺失码/缺失值/missing codes”行动态提取额外缺失码（如 `-99/缺测/—`），保守过滤说明词与过长中文串；手动 `suggest()` 同步支持。
+- **工单规则提取**：auto 模式解析明确的异常值 `drop/winsorize`（写入 `outliers.decision` 与 `basis_authorization`，避免被授权检查降级）、去重 `keep=first/last/most_complete`（支持单表显式主键去重）、跨表 `priority_tables`（`merged_master.csv` canonical 值按优先级首选表，`cross_table_report.json` 记 `priority_resolutions`，冲突表增加 `priority_table/priority_value` 列，`needs_review` 标 `no`）；否定/仅标记语句不误判。
+- **单位量纲扩展**：新增时间（s/min/h）、流速（L/min↔mL/min↔μL/min）、计数浓度（CFU/mL↔CFU/L、copies/mL↔copies/L、IU/mL↔IU/L）；不同分析物（CFU vs copies vs IU）拒绝换算；`reference/unit_aliases.csv` 与 `unit_conversions.md` 同步。
+- **旧格式与说明**：`requirements.txt` 增加可选 `xlrd>=2.0`（`.xls` 读取；缺失时记 failure）；依赖说明统一为“语法兼容 Python 3.10+，固定完整依赖栈需 Python 3.12+”。
+- **测试与跨平台**：新增 2 项端到端测试（工单 TSV/XLSX/嵌套路径/中文语义列别名/自定义缺失码 + 标准库回退；工单异常删除/去重保留最后/跨表优先级 + 新量纲断言），总测试 **42 项**；黄金哈希改用 `sha256_lf`（CRLF→LF 归一）并重生成 `expected_hashes.json`；CI 模板矩阵对齐固定依赖为 Ubuntu Python 3.12/3.13（GitHub Actions run 51730603292 两个矩阵任务均 success，此前 CI 配置见 v3.1.0 后续提交）。
+- **提交策略**：本版先本地验证与 CI 复核，不直接提交 Playground；v3.1.0 提交包（49 文件、评分 77）另存保留。总文件数保持 49（未新增文件），满足 ≤50 文件约束。
+
 ## v3.1.0 — 2026-12-25（无反馈加固：工单输出契约 + 多 sheet XLSX + 量纲扩展，不提交）
 
 在 v3.0.1 平台评分 74（attempt 172241，无案例级反馈）后，按本地可验证方向加固：
